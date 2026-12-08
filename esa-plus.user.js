@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         校務系統強化包
 // @namespace    esa-plus.c001-ZHSH
-// @version      2026.12.8.1551
-// @description  新北市校務行政系統與 e-school 訂餐後台的加強功能：假單快速審核、場地批次預約、陳情案件批次匯出、選社結果匯出、批次編輯商品
+// @version      2026.12.8.1552
+// @description  新北市校務行政系統與 e-school 訂餐後台的加強功能：假單快速審核、場地批次預約、陳情案件批次匯出、選社結果匯出、批次編輯商品、訂餐報表產生器
 // @match        https://esa.ntpc.edu.tw/*
 // @match        *://e-school.tw/*
 // @match        *://*.e-school.tw/*
@@ -22,7 +22,7 @@
   // 這支程式在哪個網站：esa＝校務系統、eschool＝e-school 訂餐後台
   var SITE = location.hostname === 'esa.ntpc.edu.tw' ? 'esa' : (/(^|\.)e-school\.tw$/.test(location.hostname) ? 'eschool' : '');
   if (!SITE) return;
-  var PACK_VER = '2026.12.8.1551';
+  var PACK_VER = '2026.12.8.1552';
   var UPDATE_URL = 'https://raw.githubusercontent.com/c001-ZHSH/esa-plus/main/esa-plus.user.js';
   var MODULES = [
     { id: "lrv-root", name: "假單快速審核", icon: "📝", hint: "任何頁面都可以開", panel: "lrv-root", site: "esa", auto: false, run: function () {
@@ -5396,6 +5396,1565 @@
 
   retireList = loadRetire();
   render();
+})();
+
+} },
+{ id: "orderReportPanel", name: "訂餐報表產生器", icon: "🧾", hint: "先查出「班級訂餐商品統計表」或「訂餐查詢(明細)」", panel: "orderReportPanel", site: "eschool", auto: false, run: function () {
+(function () {
+  'use strict';
+
+  var PANEL_ID = 'orderReportPanel';
+  var OVERLAY_ID = 'orderReportOverlay';
+  var LS_KEY = 'orderReport.shopNames';
+
+  var DEFAULT_SHOPS = {
+    '001': '自助餐',
+    '002': '丼飯',
+    '003': '麵食區',
+    '004': '早餐區(中午取餐)'
+  };
+
+  /* ---------- 小工具 ---------- */
+
+  function txt(el) {
+    return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+  /* 只取文字、不觸發版面計算 —— 大表格用 innerText 會很慢，輪詢時尤其明顯 */
+  function ctxt(el) {
+    return (el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+  function esc(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function el(tag, props, css) {
+    var n = document.createElement(tag);
+    if (props) for (var k in props) n[k] = props[k];
+    if (css) n.setAttribute('style', css);
+    return n;
+  }
+
+  /* ---------- 找到資料表（可能在 iframe 裡） ---------- */
+
+  function allDocs() {
+    var out = [];
+    (function walk(w, depth) {
+      if (depth > 6) return;
+      var d;
+      try { d = w.document; } catch (e) { return; }
+      if (!d) return;
+      out.push(d);
+      var fs;
+      try { fs = w.frames; } catch (e) { return; }
+      for (var i = 0; i < fs.length; i++) {
+        try { walk(fs[i], depth + 1); } catch (e) { /* 跨網域，略過 */ }
+      }
+    })(window.top || window, 0);
+    return out;
+  }
+
+  function findStatTable() {
+    var docs = allDocs(), best = null, bestRows = -1, i, j;
+    for (i = 0; i < docs.length; i++) {
+      var cells;
+      try { cells = docs[i].querySelectorAll('td,th'); } catch (e) { continue; }
+      for (j = 0; j < cells.length; j++) {
+        var c = cells[j];
+        if (c.closest && c.closest('#' + PANEL_ID)) continue;      // 排除自己的面板
+        if (c.closest && c.closest('#' + OVERLAY_ID)) continue;    // 排除預覽視窗
+        var t = ctxt(c);
+        if (t !== '商店代號' && t !== '商店代碼' && t !== '商店編號') continue;
+        var table = c.closest ? c.closest('table') : null;
+        if (!table) continue;
+        if ((table.textContent || '').indexOf('商品名稱') < 0) continue;
+        if (table.rows.length > bestRows) { bestRows = table.rows.length; best = table; }
+      }
+    }
+    return best;
+  }
+
+  /* ---------- 把表格展開成格子（處理 rowspan / colspan） ---------- */
+
+  function tableToGrid(table) {
+    var grid = [], rows = table.rows, r, i, j;
+    for (r = 0; r < rows.length; r++) {
+      if (!grid[r]) grid[r] = [];
+      var cells = rows[r].cells, c = 0;
+      for (i = 0; i < cells.length; i++) {
+        while (grid[r][c] !== undefined) c++;
+        var cell = cells[i];
+        var rs = cell.rowSpan || 1, cs = cell.colSpan || 1;
+        var v = ctxt(cell);
+        for (var a = 0; a < rs; a++) {
+          if (!grid[r + a]) grid[r + a] = [];
+          for (var b = 0; b < cs; b++) grid[r + a][c + b] = v;
+        }
+        c += cs;
+      }
+    }
+    for (r = 0; r < grid.length; r++) {
+      for (j = 0; j < grid[r].length; j++) if (grid[r][j] === undefined) grid[r][j] = '';
+    }
+    return grid;
+  }
+
+  /* ---------- 解析成資料列 ---------- */
+
+  function parseTable(table) {
+    var grid = tableToGrid(table);
+    var head = -1, col = {}, r, i;
+
+    for (r = 0; r < grid.length && head < 0; r++) {
+      var map = {};
+      for (i = 0; i < grid[r].length; i++) {
+        var t = grid[r][i];
+        if (t === '班級') map.cls = i;
+        else if (t === '數量') map.qty = i;
+        else if (t === '商品名稱') map.name = i;
+        else if (t === '商店代號' || t === '商店代碼' || t === '商店編號') map.code = i;
+        else if (t === '售價') map.price = i;
+      }
+      if (map.cls !== undefined && map.name !== undefined && map.code !== undefined) {
+        head = r; col = map;
+      }
+    }
+    if (head < 0) return null;
+
+    var recs = [];
+    for (r = head + 1; r < grid.length; r++) {
+      var row = grid[r];
+      var cls = (row[col.cls] || '').replace(/[：:\s]/g, '');
+      var name = (row[col.name] || '').trim();
+      var code = (row[col.code] || '').trim();
+      var qty = parseInt((row[col.qty] || '').replace(/[^\d-]/g, ''), 10);
+      if (!name || !code) continue;             // 合計列 / 空白列
+      if (cls.indexOf('合計') >= 0) continue;
+      if (!cls) continue;
+      if (!isFinite(qty) || qty <= 0) continue;
+      var price = col.price === undefined ? 0
+        : (parseInt((row[col.price] || '').replace(/[^\d-]/g, ''), 10) || 0);
+      recs.push({ cls: cls, name: name, code: code, qty: qty, price: price });
+    }
+    return recs;
+  }
+
+  function findDate() {
+    var docs = allDocs(), i;
+    for (i = 0; i < docs.length; i++) {
+      var b;
+      try { b = docs[i].body; } catch (e) { continue; }
+      if (!b) continue;
+      var m = (b.innerText || '').match(/取餐日期[：:]\s*([\d]{4}[\/\-][\d]{1,2}[\/\-][\d]{1,2})/);
+      if (m) return m[1].replace(/-/g, '/');
+    }
+    for (i = 0; i < docs.length; i++) {
+      var ins;
+      try { ins = docs[i].querySelectorAll('input'); } catch (e) { continue; }
+      for (var j = 0; j < ins.length; j++) {
+        var v = (ins[j].value || '').trim();
+        if (/^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}$/.test(v)) return v.replace(/-/g, '/');
+      }
+    }
+    return '';
+  }
+
+  /* ---------- 商店名稱對照 ---------- */
+
+  function loadShops() {
+    var m = {}, k;
+    for (k in DEFAULT_SHOPS) m[k] = DEFAULT_SHOPS[k];
+    try {
+      var raw = localStorage.getItem(LS_KEY);
+      if (raw) {
+        var o = JSON.parse(raw);
+        for (k in o) if (o[k]) m[k] = o[k];
+      }
+    } catch (e) { /* 忽略 */ }
+    return m;
+  }
+  function saveShops(m) {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(m)); } catch (e) { /* 忽略 */ }
+  }
+  function shopLabel(code, shops) {
+    var n = shops[code];
+    return n ? n : '商店 ' + code;
+  }
+
+  /* ---------- 整理資料 ---------- */
+
+  // 依「班級 → 商店 → 品項」彙整
+  function groupByClass(recs) {
+    var order = [], map = {};
+    recs.forEach(function (r) {
+      if (!map[r.cls]) { map[r.cls] = { cls: r.cls, codeOrder: [], byCode: {}, total: 0, amount: 0 }; order.push(r.cls); }
+      var g = map[r.cls];
+      if (!g.byCode[r.code]) { g.byCode[r.code] = { code: r.code, items: [], byName: {}, total: 0 }; g.codeOrder.push(r.code); }
+      var s = g.byCode[r.code];
+      if (s.byName[r.name] === undefined) { s.byName[r.name] = s.items.length; s.items.push({ name: r.name, qty: 0 }); }
+      s.items[s.byName[r.name]].qty += r.qty;
+      s.total += r.qty; g.total += r.qty; g.amount += r.qty * r.price;
+    });
+    order.sort(function (a, b) { return a.localeCompare(b, 'zh-Hant', { numeric: true }); });
+    map._order = order;
+    return map;
+  }
+
+  // 依「商店 → 班級 → 品項」彙整
+  function groupByShop(recs) {
+    var order = [], map = {};
+    recs.forEach(function (r) {
+      if (!map[r.code]) { map[r.code] = { code: r.code, clsOrder: [], byCls: {}, items: [], byName: {}, total: 0 }; order.push(r.code); }
+      var g = map[r.code];
+      if (!g.byCls[r.cls]) { g.byCls[r.cls] = { cls: r.cls, items: [], byName: {}, total: 0 }; g.clsOrder.push(r.cls); }
+      var c = g.byCls[r.cls];
+      if (c.byName[r.name] === undefined) { c.byName[r.name] = c.items.length; c.items.push({ name: r.name, qty: 0 }); }
+      c.items[c.byName[r.name]].qty += r.qty;
+      c.total += r.qty;
+      if (g.byName[r.name] === undefined) { g.byName[r.name] = g.items.length; g.items.push({ name: r.name, qty: 0 }); }
+      g.items[g.byName[r.name]].qty += r.qty;
+      g.total += r.qty;
+      g.clsOrder.sort(function (a, b) { return a.localeCompare(b, 'zh-Hant', { numeric: true }); });
+    });
+    order.sort(function (a, b) { return a.localeCompare(b, 'zh-Hant', { numeric: true }); });
+    map._order = order;
+    return map;
+  }
+
+  /* ---------- 報表樣式 ---------- */
+
+  /* 列印字級：所有尺寸都用 em 表示，只要改 .page 的 font-size 就整份等比放大，
+     版面（欄寬比例、合併儲存格、分頁規則）完全不變。 */
+  var FONT_KEY = 'orderReport.fontPx';
+  var FONT_OPTS = [
+    { v: 16, t: '標準' },
+    { v: 19, t: '大（預設）' },
+    { v: 22, t: '特大' },
+    { v: 25, t: '超大' }
+  ];
+  function loadFont() {
+    var n = 0;
+    try { n = parseInt(localStorage.getItem(FONT_KEY), 10); } catch (e) { }
+    return (n >= 12 && n <= 40) ? n : 19;
+  }
+  function saveFont(n) {
+    try { localStorage.setItem(FONT_KEY, String(n)); } catch (e) { }
+  }
+
+  function reportCss(fontPx) {
+    return [
+      '@page{size:A4 portrait;margin:12mm 10mm}',
+      '*{box-sizing:border-box}',
+      'body{margin:0;padding:0;background:#f0f2f5;',
+      '  font-family:"Microsoft JhengHei","PingFang TC","Heiti TC",sans-serif;color:#111}',
+      '.bar{position:sticky;top:0;background:#2c3e50;color:#fff;padding:10px 16px;display:flex;',
+      '  gap:10px;align-items:center;font-size:14px;z-index:9}',
+      '.bar button{font-size:14px;padding:7px 16px;border:0;border-radius:6px;background:#f39c12;',
+      '  color:#fff;font-weight:bold;cursor:pointer}',
+      '.bar .hint{opacity:.8}',
+      '.page{background:#fff;width:210mm;min-height:290mm;margin:14px auto;padding:10mm;',
+      '  box-shadow:0 2px 10px rgba(0,0,0,.15);font-size:' + fontPx + 'px;',
+      '  --pad:.4em .55em;--lh:1.4}',
+      '.ttl{font-size:1.5em;font-weight:bold;text-align:center;margin:0 0 .25em}',
+      '.sub{font-size:.95em;text-align:center;color:#333;margin:0 0 .7em}',
+      '.sub b{font-size:1.1em}',
+      'table{width:100%;border-collapse:collapse;table-layout:fixed}',
+      'th,td{border:1px solid #444;padding:var(--pad);line-height:var(--lh);font-size:1em;',
+      '  vertical-align:middle;word-break:break-all}',
+      'thead th{background:#dfe6ee;text-align:center;font-size:1em}',
+      'td.c{text-align:center}',
+      'td.shop,td.cls{text-align:center;font-weight:bold;background:#f5f8fb;font-size:1.08em}',
+      'td.shop small,td.cls small{display:block;font-weight:normal;color:#555;font-size:.72em}',
+      'td.qty{text-align:center;font-weight:bold;font-size:1.18em}',
+      'td.chk{text-align:center;color:#aaa;font-size:1.25em}',
+      'tfoot td{background:#f2f2f2;font-weight:bold;text-align:center;font-size:1.08em}',
+      '.foot{margin-top:.7em;font-size:.82em;color:#555;display:flex;justify-content:space-between}',
+      '@media print{',
+      '  body{background:#fff}',
+      '  .bar{display:none}',
+      '  .page{width:auto;min-height:0;margin:0;padding:0;box-shadow:none;',
+      '    page-break-after:always;break-after:page}',
+      '  .page:last-child{page-break-after:auto;break-after:auto}',
+      '  thead{display:table-header-group}',
+      '  tr,td,th{page-break-inside:avoid;break-inside:avoid}',
+      '}'
+    ].join('\n');
+  }
+
+  /* 自動縮排：標了 data-fit 的頁面，先壓行距與內距，還是塞不下才縮字，
+     每一頁各自判斷，內容少的頁面維持原本的大字。 */
+  function fitScript(basePx) {
+    return '<script>(function(){' +
+      'var LV=[' +
+      "['.4em .55em',1.4,1]," +
+      "['.32em .5em',1.3,1]," +
+      "['.24em .46em',1.2,1]," +
+      "['.17em .42em',1.12,1]," +
+      "['.13em .38em',1.06,1]," +
+      "['.13em .38em',1.06,.95]," +
+      "['.11em .34em',1.03,.9]," +
+      "['.09em .3em',1.0,.85]," +
+      "['.07em .28em',1.0,.8]," +
+      "['.06em .26em',1.0,.75]," +
+      "['.05em .24em',1.0,.7]," +
+      "['.04em .22em',1.0,.65]" +
+      '];' +
+      'function run(){' +
+      'var pr=document.createElement("div");' +
+      'pr.style.cssText="position:absolute;visibility:hidden;height:100mm;width:1mm";' +
+      'document.body.appendChild(pr);' +
+      'var ppm=pr.offsetHeight/100;pr.parentNode.removeChild(pr);' +
+      'if(!ppm)return;' +
+      'var LIMIT=(297-24-4)*ppm;' +          /* A4 高 297mm，上下邊界各 12mm，再留 4mm 安全 */
+      'var base=' + basePx + ';' +
+      'var secs=document.querySelectorAll(\'section.page[data-fit]\');' +
+      'for(var k=0;k<secs.length;k++){var sec=secs[k];' +
+      'var inner=sec.querySelector(".fit");if(!inner)continue;' +
+      'for(var i=0;i<LV.length;i++){' +
+      'sec.style.setProperty("--pad",LV[i][0]);' +
+      'sec.style.setProperty("--lh",LV[i][1]);' +
+      'sec.style.fontSize=(base*LV[i][2])+"px";' +
+      'if(inner.getBoundingClientRect().height<=LIMIT)break;' +
+      '}}}' +
+      'if(document.readyState==="complete")run();' +
+      'else window.addEventListener("load",run);' +
+      '})();<\/script>';
+  }
+
+  function wrapReport(title, bodyHtml, pageCount) {
+    var fp = loadFont();
+    return '<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">' +
+      '<title>' + esc(title) + '</title><style>' + reportCss(fp) + '</style></head><body>' +
+      '<div class="bar"><button onclick="window.print()">🖨 列印 / 存成 PDF</button>' +
+      '<span class="hint">共 ' + pageCount + ' 頁（每頁一張，直接按列印即可）</span></div>' +
+      bodyHtml + fitScript(fp) + '</body></html>';
+  }
+
+  function pageFoot(note, sign) {
+    return '<div class="foot"><span>' + esc(note) + '</span>' +
+      '<span>' + esc(sign) + '：＿＿＿＿＿＿＿＿</span></div>';
+  }
+
+  /* ---------- 報表1：班級領餐單 ---------- */
+
+  function buildReport1(recs, shops, date, onlyCls) {
+    var g = groupByClass(recs), html = '', pages = 0;
+    g._order.forEach(function (cls) {
+      if (onlyCls && cls !== onlyCls) return;
+      var c = g[cls];
+      pages++;
+      var rows = '';
+      c.codeOrder.slice().sort().forEach(function (code) {
+        var s = c.byCode[code];
+        s.items.forEach(function (it, i) {
+          rows += '<tr>';
+          if (i === 0) {
+            rows += '<td class="shop" rowspan="' + s.items.length + '">' +
+              esc(shopLabel(code, shops)) +
+              '<small>' + esc(code) + '　共 ' + s.total + ' 份</small></td>';
+          }
+          rows += '<td>' + esc(it.name) + '</td>' +
+            '<td class="qty">' + it.qty + '</td>' +
+            '<td class="chk">☐</td></tr>';
+        });
+      });
+      html += '<section class="page" data-fit="1"><div class="fit">' +
+        '<h1 class="ttl">' + esc(cls) + ' 班　訂餐領取單</h1>' +
+        '<p class="sub">取餐日期：<b>' + esc(date) + '</b>　｜　全班合計 <b>' + c.total + '</b> 份</p>' +
+        '<table><colgroup><col style="width:22%"><col><col style="width:14%"><col style="width:12%"></colgroup>' +
+        '<thead><tr><th>商店</th><th>餐點品項</th><th>數量</th><th>清點</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody>' +
+        '<tfoot><tr><td colspan="2">合計</td><td>' + c.total + '</td><td></td></tr></tfoot></table>' +
+        pageFoot('※ 領餐時請逐項清點，數量不符請當場反映。', '領取人簽名') +
+        '</div></section>';
+    });
+    if (!pages) return null;
+    return wrapReport('班級領餐單 ' + date, html, pages);
+  }
+
+  /* ---------- 報表2：商家分班配送單 ---------- */
+
+  function buildReport2(recs, shops, date, onlyCode) {
+    var g = groupByShop(recs), html = '', pages = 0;
+    g._order.forEach(function (code) {
+      if (onlyCode && code !== onlyCode) return;
+      var s = g[code];
+      pages++;
+      var rows = '';
+      s.clsOrder.forEach(function (cls) {
+        var c = s.byCls[cls];
+        c.items.forEach(function (it, i) {
+          rows += '<tr>';
+          if (i === 0) {
+            rows += '<td class="cls" rowspan="' + c.items.length + '">' + esc(cls) +
+              '<small>共 ' + c.total + ' 份</small></td>';
+          }
+          rows += '<td>' + esc(it.name) + '</td>' +
+            '<td class="qty">' + it.qty + '</td>' +
+            '<td class="chk">☐</td></tr>';
+        });
+      });
+      html += '<section class="page"><div class="fit">' +
+        '<h1 class="ttl">' + esc(shopLabel(code, shops)) + '（' + esc(code) + '）　分班配送單</h1>' +
+        '<p class="sub">取餐日期：<b>' + esc(date) + '</b>　｜　' + s.clsOrder.length +
+        ' 個班級　｜　合計 <b>' + s.total + '</b> 份</p>' +
+        '<table><colgroup><col style="width:16%"><col><col style="width:14%"><col style="width:12%"></colgroup>' +
+        '<thead><tr><th>班級</th><th>餐點品項</th><th>數量</th><th>裝袋</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody>' +
+        '<tfoot><tr><td colspan="2">合計</td><td>' + s.total + '</td><td></td></tr></tfoot></table>' +
+        pageFoot('※ 依班級分裝，裝袋完成請打勾。', '裝袋人員') +
+        '</div></section>';
+    });
+    if (!pages) return null;
+    return wrapReport('商家分班配送單 ' + date, html, pages);
+  }
+
+  /* ---------- 報表3：商家製作總表 ---------- */
+
+  function buildReport3(recs, shops, date, onlyCode) {
+    var g = groupByShop(recs), html = '', pages = 0;
+    g._order.forEach(function (code) {
+      if (onlyCode && code !== onlyCode) return;
+      var s = g[code];
+      pages++;
+      var items = s.items.slice().sort(function (a, b) {
+        return b.qty - a.qty || a.name.localeCompare(b.name, 'zh-Hant');
+      });
+      var rows = items.map(function (it) {
+        return '<tr><td>' + esc(it.name) + '</td>' +
+          '<td class="qty">' + it.qty + '</td>' +
+          '<td class="chk">☐</td></tr>';
+      }).join('');
+      html += '<section class="page" data-fit="1"><div class="fit">' +
+        '<h1 class="ttl">' + esc(shopLabel(code, shops)) + '（' + esc(code) + '）　當日製作總表</h1>' +
+        '<p class="sub">取餐日期：<b>' + esc(date) + '</b>　｜　' + items.length +
+        ' 種品項　｜　合計 <b>' + s.total + '</b> 份</p>' +
+        '<table><colgroup><col><col style="width:18%"><col style="width:14%"></colgroup>' +
+        '<thead><tr><th>餐點品項</th><th>製作數量</th><th>完成</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody>' +
+        '<tfoot><tr><td>合計</td><td>' + s.total + '</td><td></td></tr></tfoot></table>' +
+        pageFoot('※ 先照本表做齊總量，再依「分班配送單」裝袋。', '製作人員') +
+        '</div></section>';
+    });
+    if (!pages) return null;
+    return wrapReport('商家製作總表 ' + date, html, pages);
+  }
+
+  /* ---------- 預覽視窗 ---------- */
+
+  function showReport(html, title) {
+    var old = document.getElementById(OVERLAY_ID);
+    if (old) old.remove();
+
+    var ov = el('div', { id: OVERLAY_ID }, 'position:fixed;inset:0;z-index:2147483646;' +
+      'background:rgba(0,0,0,.55);display:flex;flex-direction:column');
+
+    var bar = el('div', null, 'flex:0 0 auto;background:#2c3e50;color:#fff;padding:9px 14px;' +
+      'display:flex;gap:10px;align-items:center;font:14px/1.4 "Microsoft JhengHei",sans-serif');
+    bar.appendChild(el('span', { textContent: title }, 'font-weight:bold;flex:1'));
+
+    var bPrint = el('button', { textContent: '🖨 列印 / 存成 PDF' },
+      'font:bold 14px sans-serif;padding:7px 16px;border:0;border-radius:6px;background:#f39c12;color:#fff;cursor:pointer');
+    var bTab = el('button', { textContent: '↗ 另開分頁' },
+      'font:14px sans-serif;padding:7px 14px;border:0;border-radius:6px;background:#3498db;color:#fff;cursor:pointer');
+    var bClose = el('button', { textContent: '✕ 關閉' },
+      'font:14px sans-serif;padding:7px 14px;border:0;border-radius:6px;background:#7f8c8d;color:#fff;cursor:pointer');
+    bar.appendChild(bPrint); bar.appendChild(bTab); bar.appendChild(bClose);
+
+    var frame = el('iframe', null, 'flex:1 1 auto;width:100%;border:0;background:#f0f2f5');
+    ov.appendChild(bar); ov.appendChild(frame);
+    document.body.appendChild(ov);
+
+    frame.srcdoc = html.replace('</head>', '<style>.bar{display:none}</style></head>');
+
+    bPrint.onclick = function () {
+      try { frame.contentWindow.focus(); frame.contentWindow.print(); }
+      catch (e) { alert('列印失敗，請改按「另開分頁」再列印。'); }
+    };
+    bTab.onclick = function () {
+      var w = window.open('', '_blank');
+      if (!w) { alert('瀏覽器擋掉新分頁，請允許彈出視窗，或直接用左邊的列印鍵。'); return; }
+      w.document.open(); w.document.write(html); w.document.close();
+    };
+    bClose.onclick = function () { ov.remove(); };
+  }
+
+  /* ================= 報表④：班級訂購明細 ================= */
+  /* 資料來源：報表管理 → 訂餐查詢(明細)（Report_Person_Order.aspx）
+     做法：逐班在背景送出「分班級列印」的 postback，再用隱藏 iframe 載入
+           Report_Viewer.aspx?report_name=PersonOrderClass（Crystal 報表）並解析。
+           商品屬於哪家商店，另外用查詢清單逐商店掃一次得到對照表。 */
+
+  var R4 = {
+    doc: null, url: '', fields: null, names: {}, btnVal: {},
+    classes: [], shops: [], date: '',
+    cancel: false, running: false, rows: null, warnings: [],
+    mode: ''
+  };
+  var r4Seq = 0;
+
+  function findSearchDoc() {
+    var ds = allDocs();
+    for (var i = 0; i < ds.length; i++) {
+      try {
+        if (ds[i].querySelector('[name$="$web_factory_dd"]') &&
+          ds[i].querySelector('[name$="$btnPrintClass"]')) return ds[i];
+      } catch (e) { /* 跨網域 */ }
+    }
+    return null;
+  }
+
+  function r4FormState(doc) {
+    var f = doc.querySelector('form'), out = {};
+    if (!f) return out;
+    var els = f.querySelectorAll('input,select,textarea'), i;
+    for (i = 0; i < els.length; i++) {
+      var e = els[i];
+      if (!e.name) continue;
+      var t = (e.type || '').toLowerCase();
+      if (t === 'submit' || t === 'button' || t === 'image' || t === 'reset' || t === 'file') continue;
+      if ((t === 'checkbox' || t === 'radio') && !e.checked) continue;
+      out[e.name] = e.value == null ? '' : e.value;
+    }
+    return out;
+  }
+
+  function r4Init(doc) {
+    R4.doc = doc;
+    // 用 document.URL，不要用 form.action —— 這個系統的 action 帶舊式 %uXXXX 編碼，拿去 fetch 會 404
+    R4.url = doc.URL || (doc.location && doc.location.href) || '';
+    var names = {}, vals = {};
+    ['web_factory_dd', 'category_dd', 'menu_dd', 'DropDownList1', 'DropDownList2',
+      'DropDownList3', 'Coop_No_dd', 'OrderStatus_dd', 'TextBox1', 'TextBox3',
+      'TextBox4', 'TextBox2', 'Button1', 'Button5', 'btnPrintClass'].forEach(function (s) {
+        var e = doc.querySelector('[name$="$' + s + '"]');
+        if (e) { names[s] = e.name; vals[s] = e.value; }
+      });
+    R4.names = names; R4.btnVal = vals;
+    R4.fields = r4FormState(doc);
+
+    var sel = doc.querySelector('[name$="$DropDownList2"]'), cs = [], i;
+    if (sel) for (i = 0; i < sel.options.length; i++) {
+      var o = sel.options[i], v = (o.value || '').trim(), t = (o.text || '').trim();
+      if (!/^[1-9]\d{2}$/.test(v)) continue;                 // 排除「全部」(0) 與教職員(001)
+      if (/教職員|教師|職員|老師|工友/.test(t)) continue;
+      cs.push({ value: v, label: (t.split('_')[0] || v).trim() });
+    }
+    R4.classes = cs;
+
+    var ss = doc.querySelector('[name$="$web_factory_dd"]'), sh = [];
+    if (ss) for (i = 0; i < ss.options.length; i++) {
+      var oo = ss.options[i], vv = (oo.value || '').trim(), tt = (oo.text || '').trim();
+      if (!vv || vv === '0' || /^-+/.test(tt)) continue;
+      sh.push({ value: vv, label: tt });
+    }
+    R4.shops = sh;
+
+    // 順手把商店名稱對照更新進來（下拉選單就是最正確的來源）
+    if (sh.length) {
+      var m = loadShops();
+      sh.forEach(function (s) { if (s.label) m[s.value] = s.label; });
+      saveShops(m);
+    }
+
+    var d1 = doc.querySelector('[name$="$TextBox1"]');
+    R4.date = d1 ? (d1.value || '').trim() : '';
+  }
+
+  function r4Post(over, btnName, btnVal) {
+    var body = new URLSearchParams(), k;
+    for (k in R4.fields) body.set(k, R4.fields[k]);
+    body.set('__EVENTTARGET', '');
+    body.set('__EVENTARGUMENT', '');
+    if (over) for (k in over) { if (k) body.set(k, over[k]); }
+    if (btnName) body.set(btnName, btnVal == null ? '' : btnVal);
+
+    return fetch(R4.url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString()
+    }).then(function (r) {
+      if (!r.ok) throw new Error('伺服器回應 ' + r.status);
+      return r.text();
+    }).then(function (html) {
+      var d = new DOMParser().parseFromString(html, 'text/html');
+      ['__VIEWSTATE', '__VIEWSTATEGENERATOR', '__EVENTVALIDATION', '__LASTFOCUS'].forEach(function (nm) {
+        var e = d.querySelector('input[name="' + nm + '"]');
+        if (e) R4.fields[nm] = e.value;
+      });
+      if (over) for (var kk in over) R4.fields[kk] = over[kk];   // 讓下一次 POST 沿用同樣條件
+      return d;
+    });
+  }
+
+  function r4Criteria(shopValue, classValue) {
+    var o = {};
+    if (R4.names.web_factory_dd) o[R4.names.web_factory_dd] = shopValue;
+    if (R4.names.DropDownList2) o[R4.names.DropDownList2] = classValue;
+    if (R4.names.category_dd) o[R4.names.category_dd] = '0';
+    if (R4.names.menu_dd) o[R4.names.menu_dd] = '0';
+    if (R4.names.TextBox4) o[R4.names.TextBox4] = '';
+    return o;
+  }
+
+  /* --- 查詢清單（grid）--- 這是「品項與數量」的正確來源。
+         實測：清單在「商店＝全部」時正常，只有 Crystal 報表會重複輸出，
+         所以數量一律以清單為準，報表只拿來補座號。 --- */
+
+  function r4ParseGrid(d) {
+    var cells = d.querySelectorAll('td,th'), table = null, i;
+    for (i = 0; i < cells.length; i++) {
+      if (txt(cells[i]) !== '商品名稱') continue;
+      var t = cells[i].closest('table');
+      if (t && txt(t).indexOf('學號') >= 0) { table = t; break; }
+    }
+    var rows = [];
+    if (table) {
+      var g = tableToGrid(table), head = -1, col = {}, r, c;
+      for (r = 0; r < g.length && head < 0; r++) {
+        var m = {};
+        for (c = 0; c < g[r].length; c++) {
+          var h = g[r][c];
+          if (h === '姓名') m.name = c;
+          else if (h === '商品名稱') m.item = c;
+          else if (h === '訂購數量' || h === '數量') m.qty = c;
+          else if (h === '學號') m.sid = c;
+        }
+        if (m.name !== undefined && m.item !== undefined) { head = r; col = m; }
+      }
+      if (head >= 0) for (r = head + 1; r < g.length; r++) {
+        var nm = (g[r][col.name] || '').trim(), it = (g[r][col.item] || '').trim();
+        if (!nm || !it || nm === '姓名') continue;
+        var q = col.qty === undefined ? 1
+          : (parseInt((g[r][col.qty] || '').replace(/[^\d]/g, ''), 10) || 1);
+        rows.push({
+          name: nm, item: it, qty: q,
+          sid: col.sid === undefined ? '' : (g[r][col.sid] || '').trim()
+        });
+      }
+    }
+    var body = d.body ? (d.body.innerText || '') : '';
+    var mm = body.match(/共\s*(\d+)\s*頁/);
+    return { rows: rows, pages: mm ? (parseInt(mm[1], 10) || 1) : 1 };
+  }
+
+  function r4Grid(shopValue, classValue, onProgress, label) {
+    var acc = [], page = 1, total = 1;
+    function step() {
+      if (page > total || page > 30 || R4.cancel) return Promise.resolve(acc);
+      var over = r4Criteria(shopValue, classValue);
+      if (R4.names.TextBox2) over[R4.names.TextBox2] = String(page);
+      var btn = page === 1 ? R4.names.Button1 : R4.names.Button5;
+      var bv = page === 1 ? R4.btnVal.Button1 : R4.btnVal.Button5;
+      if (label && onProgress) {
+        onProgress(label + (total > 1 ? '（第 ' + page + '/' + total + ' 頁）' : ''));
+      }
+      return r4Post(over, btn, bv).then(function (d) {
+        var g = r4ParseGrid(d);
+        total = g.pages || 1;
+        acc = acc.concat(g.rows);
+        page++;
+        return step();
+      });
+    }
+    return step();
+  }
+
+  function r4ScanProducts(onProgress) {
+    var map = {}, dup = {}, i = 0, shops = R4.shops.slice();
+    function next() {
+      if (i >= shops.length || R4.cancel) return Promise.resolve({ map: map, dup: dup });
+      var s = shops[i++];
+      return r4Grid(s.value, '0', onProgress, '讀取商品對照：' + s.label).then(function (rows) {
+        rows.forEach(function (r) {
+          if (map[r.item] && map[r.item] !== s.value) dup[r.item] = 1;
+          else if (!map[r.item]) map[r.item] = s.value;
+        });
+        return next();
+      });
+    }
+    return next();
+  }
+
+  /* --- Crystal 報表頁 --- */
+
+  var r4Frame = null;
+  function r4GetFrame() {
+    if (r4Frame && r4Frame.parentNode) return r4Frame;
+    r4Frame = el('iframe', null,
+      'position:fixed;left:-20000px;top:0;width:1100px;height:1400px;border:0;visibility:hidden');
+    document.body.appendChild(r4Frame);
+    return r4Frame;
+  }
+  function r4DropFrame() {
+    if (r4Frame && r4Frame.parentNode) r4Frame.parentNode.removeChild(r4Frame);
+    r4Frame = null;
+  }
+  function r4InnerDoc(d) {
+    var ifr = d.querySelectorAll('iframe'), i;
+    for (i = 0; i < ifr.length; i++) {
+      var cd;
+      try { cd = ifr[i].contentDocument; } catch (e) { continue; }
+      if (cd && cd.body && cd.body.querySelector('div[id^="Section"],div[id^="Text"]')) return cd;
+    }
+    return null;
+  }
+  function r4ViewerUrl() {
+    var q = 'Report_Viewer.aspx?report_name=PersonOrderClass&_r=' + (++r4Seq);
+    try { return new URL(q, R4.url).href; } catch (e) { return q; }
+  }
+  /* expectCls：等到報表標頭的「班級：XXX」確實是我們要的那一班才回傳，
+     避免拿到上一次查詢殘留的報表（這套系統會發生）。 */
+  function r4LoadViewer(expectCls) {
+    return new Promise(function (res, rej) {
+      var f = r4GetFrame(), t0 = Date.now();
+      f.src = r4ViewerUrl();
+      var iv = setInterval(function () {
+        if (R4.cancel) { clearInterval(iv); rej(new Error('已取消')); return; }
+        var d = null;
+        try { d = f.contentDocument; } catch (e) { d = null; }
+        if (d && d.getElementById('CrystalReportViewer1')) {
+          var inner = r4InnerDoc(d);
+          if (inner) {
+            if (!expectCls) { clearInterval(iv); res({ outer: d, inner: inner, stale: false }); return; }
+            var got = r4ParsePage(inner, '').lastCls;
+            if (got === expectCls) { clearInterval(iv); res({ outer: d, inner: inner, stale: false }); return; }
+            if (Date.now() - t0 > 6000) {
+              clearInterval(iv);
+              res({ outer: d, inner: inner, stale: true, got: got });
+              return;
+            }
+          } else if (Date.now() - t0 > 9000) {
+            clearInterval(iv); res({ outer: d, inner: null, stale: false }); return;
+          }
+        }
+        if (Date.now() - t0 > 30000) { clearInterval(iv); rej(new Error('報表載入逾時')); }
+      }, 200);
+    });
+  }
+
+  var R4FIELD = {
+    orderdate: 'date', id: 'item', quantity: 'qty',
+    idname: 'name', seatno: 'seat', SerialNum: 'serial'
+  };
+  function r4ParsePage(doc, inheritCls) {
+    var rows = {}, marks = [], pageInfo = null;
+    var all = doc.querySelectorAll('div[id]'), i;
+    for (i = 0; i < all.length; i++) {
+      var e = all[i], id = e.id || '';
+      var top = parseInt((e.style && e.style.top) || '', 10);
+      var m = id.match(/^(orderdate|id|quantity|idname|seatno|SerialNum)\d*-\d+$/);
+      if (m) {
+        if (isNaN(top)) continue;
+        if (!rows[top]) rows[top] = {};
+        rows[top][R4FIELD[m[1]]] = txt(e);
+        continue;
+      }
+      if (/^Text\d+$/.test(id)) {
+        var mm = txt(e).match(/班級[：:]\s*(\S+)/);
+        if (mm) marks.push({ top: isNaN(top) ? 0 : top, cls: mm[1] });
+      }
+      if (!pageInfo && /^第.*頁/.test(id)) {
+        var pm = txt(e).match(/Page\s+(\d+)\s+of\s+(\d+)/i);
+        if (pm) pageInfo = { page: +pm[1], total: +pm[2] };
+      }
+    }
+    if (!pageInfo) {
+      var bm = (doc.body.innerText || '').match(/Page\s+(\d+)\s+of\s+(\d+)/i);
+      if (bm) pageInfo = { page: +bm[1], total: +bm[2] };
+    }
+    marks.sort(function (a, b) { return a.top - b.top; });
+    var out = [], lastCls = inheritCls || '';
+    Object.keys(rows).map(Number).sort(function (a, b) { return a - b; }).forEach(function (top) {
+      var r = rows[top];
+      if (!r.item || !r.name) return;
+      var cls = inheritCls || '';
+      for (var k = 0; k < marks.length; k++) if (marks[k].top <= top) cls = marks[k].cls;
+      if (cls) lastCls = cls;
+      out.push({
+        cls: cls || lastCls, seat: (r.seat || '').trim(), name: r.name,
+        item: r.item, qty: parseInt(r.qty, 10) || 1
+      });
+    });
+    if (marks.length) lastCls = marks[marks.length - 1].cls;
+    return {
+      rows: out, lastCls: lastCls,
+      page: pageInfo ? pageInfo.page : 1, total: pageInfo ? pageInfo.total : 1
+    };
+  }
+
+  function r4NextPage(outer, curPage) {
+    return new Promise(function (res) {
+      var btn = outer.getElementById('CrystalReportViewer1_toptoolbar_nextPg');
+      if (!btn) { res(false); return; }
+      var target = btn.querySelector('div') || btn;
+      var W = outer.defaultView;
+      ['mouseover', 'mousedown', 'mouseup', 'click'].forEach(function (t) {
+        try { target.dispatchEvent(new W.MouseEvent(t, { bubbles: true, cancelable: true, view: W })); }
+        catch (e) { /* 忽略 */ }
+      });
+      var t0 = Date.now();
+      var iv = setInterval(function () {
+        if (R4.cancel) { clearInterval(iv); res(false); return; }
+        var inner = r4InnerDoc(outer);
+        if (inner) {
+          var p = r4ParsePage(inner);
+          if (p.page !== curPage) { clearInterval(iv); res(true); return; }
+        }
+        if (Date.now() - t0 > 15000) { clearInterval(iv); res(false); }
+      }, 250);
+    });
+  }
+
+  /* --- 從 Crystal 報表取「姓名 → 座號」對照 ---
+         報表就算把資料重複輸出也沒關係，對照表不受影響。 --- */
+
+  function r4Seats(shopValue, classValue, expectCls, retried) {
+    return r4Post(r4Criteria(shopValue, classValue), R4.names.btnPrintClass, R4.btnVal.btnPrintClass)
+      .then(function () { return r4LoadViewer(expectCls); })
+      .then(function (v) {
+        // 拿到的是上一次查詢殘留的報表 → 重送一次條件再讀
+        if (v.stale && !retried && !R4.cancel) {
+          return r4Seats(shopValue, classValue, expectCls, true);
+        }
+        if (v && v.__done) return v;
+        var res = { byKey: {}, byName: {}, conflict: {}, incomplete: false, cls: '', stale: !!v.stale, __done: 1 };
+        if (!v.inner) { res.incomplete = true; return res; }
+        if (v.stale) { res.incomplete = true; return res; }
+        function absorb(p) {
+          if (p.lastCls && !res.cls) res.cls = p.lastCls;
+          p.rows.forEach(function (x) {
+            if (!x.seat || !x.name) return;
+            res.byKey[x.name + '|' + x.item] = x.seat;
+            if (res.byName[x.name] === undefined) res.byName[x.name] = x.seat;
+            else if (res.byName[x.name] !== x.seat) res.conflict[x.name] = 1;
+          });
+        }
+        var first = r4ParsePage(v.inner, '');
+        absorb(first);
+        var cur = first.page, total = first.total, last = first.lastCls;
+        function step() {
+          if (cur >= total || R4.cancel) return Promise.resolve(res);
+          return r4NextPage(v.outer, cur).then(function (ok) {
+            if (!ok) { res.incomplete = true; return res; }
+            var inner2 = r4InnerDoc(v.outer);
+            if (!inner2) { res.incomplete = true; return res; }
+            var p2 = r4ParsePage(inner2, last);
+            if (p2.page === cur) { res.incomplete = true; return res; }
+            absorb(p2);
+            last = p2.lastCls || last;
+            cur = p2.page;
+            return step();
+          });
+        }
+        return step();
+      });
+  }
+
+  /* --- 彙整 ---
+     每一班：① 用清單拿到正確的品項與數量 ② 用報表補座號 ③ 用商品對照決定商店
+     （商品名稱若跨商店重複，才額外用「該班 × 各商店」的清單精確判定） */
+
+  function r4Collect(onProgress, onlyClass) {
+    R4.cancel = false;
+    R4.warnings = [];
+    R4.mode = 'G';
+    var classes = onlyClass
+      ? R4.classes.filter(function (c) { return c.value === onlyClass; })
+      : R4.classes;
+    if (!classes.length) return Promise.resolve([]);
+
+    var byCls = {}, prodMap = {}, dupSet = {};
+    function note(m) { if (R4.warnings.indexOf(m) < 0) R4.warnings.push(m); }
+    function flatten() {
+      var out = [], k;
+      for (k in byCls) out = out.concat(byCls[k]);
+      return out;
+    }
+
+    return r4ScanProducts(onProgress).then(function (res) {
+      prodMap = res.map; dupSet = res.dup;
+      var i = 0;
+
+      function nextClass() {
+        if (i >= classes.length || R4.cancel) return Promise.resolve(flatten());
+        var c = classes[i++], idx = i, n = classes.length;
+        var tag = '(' + idx + '/' + n + ') ' + c.label + ' 班';
+        onProgress('讀取訂單：' + tag, idx, n);
+
+        var orders = null, seats = null, shopOf = {};
+
+        return r4Grid('0', c.value, onProgress, '讀取訂單：' + tag).then(function (rows) {
+          orders = rows;
+          if (!orders.length) { byCls[c.label] = []; return null; }
+          onProgress('讀取座號：' + tag, idx, n);
+          return r4Seats('0', c.value, c.label).then(function (sm) {
+            seats = sm;
+            // 商品名稱跨商店重複時，用「該班 × 各商店」的清單精確判定商店（純清單，很快）
+            var needExact = orders.some(function (o) { return dupSet[o.item]; });
+            if (!needExact) return null;
+            var j = 0;
+            function shopStep() {
+              if (j >= R4.shops.length || R4.cancel) return Promise.resolve(null);
+              var sh = R4.shops[j++];
+              onProgress('確認商店：' + tag + ' / ' + sh.label, idx, n);
+              return r4Grid(sh.value, c.value, null, null).then(function (rr) {
+                rr.forEach(function (x) { shopOf[x.name + '|' + x.item] = sh.value; });
+                return shopStep();
+              });
+            }
+            return shopStep();
+          });
+        }).then(function () {
+          if (!orders || !orders.length) return null;
+          function build() {
+            return orders.map(function (o) {
+              var k = o.name + '|' + o.item;
+              return {
+                cls: c.label,
+                seat: (seats && (seats.byKey[k] || seats.byName[o.name])) || '',
+                name: o.name, item: o.item, qty: o.qty,
+                shop: shopOf[k] || prodMap[o.item] || ''
+              };
+            });
+          }
+          var rows = build();
+          var missing = rows.filter(function (x) { return !x.seat; });
+          if (!missing.length) { byCls[c.label] = rows; return null; }
+
+          // 座號沒補齊（通常是報表分頁沒翻完）→ 改用逐商店的報表把座號補起來
+          onProgress('補讀座號：' + tag, idx, n);
+          var j2 = 0;
+          function seatStep() {
+            if (j2 >= R4.shops.length || R4.cancel) return Promise.resolve(null);
+            var sh = R4.shops[j2++];
+            return r4Seats(sh.value, c.value, c.label).then(function (sm2) {
+              var k2;
+              for (k2 in sm2.byKey) if (seats.byKey[k2] === undefined) seats.byKey[k2] = sm2.byKey[k2];
+              for (k2 in sm2.byName) if (seats.byName[k2] === undefined) seats.byName[k2] = sm2.byName[k2];
+              return seatStep();
+            }).catch(function () { return seatStep(); });
+          }
+          return seatStep().then(function () {
+            var rows2 = build();
+            var still = rows2.filter(function (x) { return !x.seat; });
+            if (still.length) {
+              note(c.label + ' 班有 ' + still.length + ' 筆讀不到座號（' +
+                still.slice(0, 3).map(function (x) { return x.name; }).join('、') + '…），座號欄會空白。');
+            }
+            byCls[c.label] = rows2;
+            return null;
+          });
+        }).then(function () {
+          if (seats && Object.keys(seats.conflict).length) {
+            note(c.label + ' 班有同名同學（' + Object.keys(seats.conflict).slice(0, 3).join('、') +
+              '），座號可能對錯，請人工確認。');
+          }
+          return nextClass();
+        }).catch(function (e) {
+          note(c.label + ' 班讀取失敗：' + ((e && e.message) || e));
+          return nextClass();
+        });
+      }
+      return nextClass();
+    });
+  }
+
+  /* --- 報表④ 版面 --- */
+
+  function buildReport4(rows, shops, date, onlyCls) {
+    var order = [], map = {};
+    rows.forEach(function (r) {
+      if (!map[r.cls]) { map[r.cls] = { cls: r.cls, shopOrder: [], byShop: {}, total: 0 }; order.push(r.cls); }
+      var g = map[r.cls], code = r.shop || '__';
+      if (!g.byShop[code]) { g.byShop[code] = { code: code, items: [], total: 0 }; g.shopOrder.push(code); }
+      g.byShop[code].items.push(r);
+      g.byShop[code].total += r.qty;
+      g.total += r.qty;
+    });
+    order.sort(function (a, b) { return a.localeCompare(b, 'zh-Hant', { numeric: true }); });
+
+    var html = '', pages = 0;
+    order.forEach(function (cls) {
+      if (onlyCls && cls !== onlyCls) return;
+      var g = map[cls];
+      pages++;
+      var body = '';
+      g.shopOrder.slice().sort().forEach(function (code) {
+        var s = g.byShop[code];
+        s.items.sort(function (a, b) {
+          var sa = parseInt(a.seat, 10), sb = parseInt(b.seat, 10);
+          if (isNaN(sa)) sa = 9999;
+          if (isNaN(sb)) sb = 9999;
+          return sa - sb || a.name.localeCompare(b.name, 'zh-Hant');
+        });
+        s.items.forEach(function (it, i) {
+          body += '<tr>';
+          if (i === 0) {
+            body += '<td class="shop" rowspan="' + s.items.length + '">' +
+              esc(code === '__' ? '（未對到商店）' : shopLabel(code, shops)) +
+              '<small>' + (code === '__' ? '' : esc(code) + '　') + '共 ' + s.total + ' 份</small></td>';
+          }
+          body += '<td class="c">' + esc(it.seat) + '</td>' +
+            '<td class="c">' + esc(it.name) + '</td>' +
+            '<td>' + esc(it.item) + '</td>' +
+            '<td class="qty">' + it.qty + '</td>' +
+            '<td class="chk">☐</td></tr>';
+        });
+      });
+      html += '<section class="page" data-fit="1"><div class="fit">' +
+        '<h1 class="ttl">' + esc(cls) + ' 班　訂購明細</h1>' +
+        '<p class="sub">取餐日期：<b>' + esc(date) + '</b>　｜　全班合計 <b>' + g.total + '</b> 份</p>' +
+        '<table><colgroup><col style="width:19%"><col style="width:8%"><col style="width:15%">' +
+        '<col><col style="width:9%"><col style="width:9%"></colgroup>' +
+        '<thead><tr><th>商店</th><th>座號</th><th>姓名</th><th>餐點品項</th><th>數量</th><th>領取</th></tr></thead>' +
+        '<tbody>' + body + '</tbody>' +
+        '<tfoot><tr><td colspan="4">合計</td><td>' + g.total + '</td><td></td></tr></tfoot></table>' +
+        pageFoot('※ 依商店分段，段內按座號排序；領取後請在最右欄打勾。', '班級幹部簽名') +
+        '</div></section>';
+    });
+    if (!pages) return null;
+    return wrapReport('班級訂購明細 ' + date, html, pages);
+  }
+
+  /* ---------- 控制面板 ---------- */
+
+  /* 在統計表頁把日期填進去並按下查詢（內層 iframe 會重載，但面板在最外層不會被殺掉） */
+  function statQuery(doc, dateStr) {
+    var ins = doc.querySelectorAll('input'), i, hit = 0;
+    for (i = 0; i < ins.length; i++) {
+      var v = (ins[i].value || '').trim();
+      if (/^\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}$/.test(v) || ins[i].type === 'date') {
+        ins[i].value = dateStr;
+        try {
+          ins[i].dispatchEvent(new Event('input', { bubbles: true }));
+          ins[i].dispatchEvent(new Event('change', { bubbles: true }));
+        } catch (e) { /* 忽略 */ }
+        hit++;
+      }
+    }
+    var btn = null, els = doc.querySelectorAll('input,button,a');
+    for (i = 0; i < els.length; i++) {
+      var t = (els[i].value || els[i].textContent || '').replace(/\s+/g, '');
+      if (t.indexOf('價格統計查詢') >= 0) { btn = els[i]; break; }
+      if (!btn && t.indexOf('數量查詢') >= 0) btn = els[i];
+    }
+    if (!btn) return false;
+    btn.click();
+    return hit > 0;
+  }
+
+  function injectPanelStyle() {
+    if (document.getElementById('orderReportStyle')) return;
+    var st = document.createElement('style');
+    st.id = 'orderReportStyle';
+    st.textContent =
+      '@keyframes orpSlide{0%{left:-40%}100%{left:100%}}' +
+      '#' + PANEL_ID + ' .orp-track{position:relative;height:8px;background:#e6ebef;' +
+      'border-radius:4px;overflow:hidden}' +
+      '#' + PANEL_ID + ' .orp-ind{position:absolute;top:0;left:-40%;width:40%;height:100%;' +
+      'animation:orpSlide 1.05s linear infinite}';
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  /* 進度條：pct 給數字就是實際進度，給 null 就是「不確定，正在跑」 */
+  function setBar(fill, pct) {
+    if (pct == null) {
+      fill.className = 'orp-ind';
+      fill.style.transition = 'none';
+      fill.style.width = '40%';
+    } else {
+      fill.className = '';
+      fill.style.transition = 'width .2s';
+      fill.style.left = '0';
+      fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+    }
+  }
+
+  function toISODate(d) {
+    var m = String(d || '').match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+    if (!m) return '';
+    return m[1] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2);
+  }
+  function fromISODate(d) {
+    var m = String(d || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return m ? (m[1] + '/' + m[2] + '/' + m[3]) : '';
+  }
+  function supportsDateInput() {
+    var i = document.createElement('input');
+    try { i.type = 'date'; } catch (e) { return false; }
+    return i.type === 'date';
+  }
+
+  function buildPanel(recs, date, hasSearch) {
+    var old = document.getElementById(PANEL_ID);
+    if (old) old.remove();
+    injectPanelStyle();
+    if (window.__orderReportPoll) { clearInterval(window.__orderReportPoll); }
+
+    var shops = loadShops();
+    var ST = { recs: recs, date: date, table: findStatTable(), sig: '' };
+
+    var p = el('div', { id: PANEL_ID },
+      'position:fixed;top:14px;right:14px;z-index:2147483645;width:340px;background:#fff;' +
+      'border:1px solid #b9c4d0;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.25);' +
+      'font:14px/1.6 "Microsoft JhengHei","PingFang TC",sans-serif;color:#222;overflow:hidden;' +
+      'max-height:92vh;display:flex;flex-direction:column');
+
+    var hd = el('div', null, 'background:#2c3e50;color:#fff;padding:9px 12px;display:flex;align-items:center;flex:0 0 auto');
+    hd.appendChild(el('span', { textContent: '訂餐報表產生器' }, 'font-weight:bold;flex:1'));
+    var x = el('span', { textContent: '✕' }, 'cursor:pointer;padding:0 4px');
+    x.onclick = function () {
+      R4.cancel = true; r4DropFrame();
+      if (window.__orderReportPoll) clearInterval(window.__orderReportPoll);
+      p.remove();
+    };
+    hd.appendChild(x);
+    p.appendChild(hd);
+
+    var body = el('div', null, 'padding:12px;overflow-y:auto;flex:1 1 auto');
+    p.appendChild(body);
+
+    /* --- 日期列：改日期不必離開面板 --- */
+    var dRow = el('div', null, 'display:flex;gap:6px;align-items:center;margin-bottom:6px');
+    dRow.appendChild(el('span', { textContent: '日期' }, 'color:#666;font-size:13px;white-space:nowrap'));
+    var useDate = supportsDateInput();
+    var dInp = el('input', null,
+      'flex:1;min-width:0;padding:5px 6px;border:1px solid #ccc;border-radius:4px;font-size:13px');
+    if (useDate) { dInp.type = 'date'; dInp.value = toISODate(date); }
+    else { dInp.type = 'text'; dInp.value = date || ''; dInp.placeholder = '2026/09/01'; }
+    function readDate() {
+      return useDate ? fromISODate(dInp.value) : dInp.value.trim().replace(/-/g, '/');
+    }
+    function writeDate(d) {
+      if (useDate) dInp.value = toISODate(d); else dInp.value = d || '';
+    }
+    var dBtn = el('button', { textContent: '重新查詢' },
+      'padding:6px 12px;border:0;border-radius:5px;background:#2980b9;color:#fff;font-size:13px;cursor:pointer;white-space:nowrap');
+    dRow.appendChild(dInp); dRow.appendChild(dBtn);
+    body.appendChild(dRow);
+
+    /* 讀取中的進度列（統計表重新查詢時用） */
+    var busyRow = el('div', null, 'margin-bottom:8px;display:none');
+    var busyTxt = el('div', { textContent: '' }, 'font-size:12px;color:#2980b9;margin-bottom:4px');
+    var busyTrack = el('div', null, '');
+    busyTrack.className = 'orp-track';
+    var busyFill = el('div', null, 'height:100%;background:#2980b9;border-radius:4px');
+    busyTrack.appendChild(busyFill);
+    busyRow.appendChild(busyTxt); busyRow.appendChild(busyTrack);
+    body.appendChild(busyRow);
+
+    var busyTimer = null;
+    function beginBusy(msg) {
+      busyRow.style.display = '';
+      busyTxt.textContent = msg;
+      setBar(busyFill, null);
+      if (busyTimer) clearTimeout(busyTimer);
+      busyTimer = setTimeout(function () {
+        endBusy();
+        render('查詢等太久了，若畫面已有新資料請再按一次「重新查詢」');
+      }, 25000);
+    }
+    function endBusy() {
+      busyRow.style.display = 'none';
+      if (busyTimer) { clearTimeout(busyTimer); busyTimer = null; }
+    }
+
+    var infoBox = el('div', null,
+      'background:#eef3f8;border:1px solid #d6dee9;border-radius:6px;padding:8px 10px;margin-bottom:10px;font-size:13px');
+    body.appendChild(infoBox);
+
+    /* --- 列印字級 --- */
+    var fw = el('div', null, 'display:flex;gap:6px;align-items:center;margin-bottom:4px;font-size:13px');
+    fw.appendChild(el('span', { textContent: '列印字級' }, 'color:#666;white-space:nowrap'));
+    var fsel = el('select', null, 'flex:1;padding:4px;border:1px solid #ccc;border-radius:4px;font-size:13px');
+    var curFont = loadFont();
+    FONT_OPTS.forEach(function (o) {
+      var op = el('option', { value: String(o.v), textContent: o.t });
+      if (o.v === curFont) op.selected = true;
+      fsel.appendChild(op);
+    });
+    fsel.onchange = function () { saveFont(parseInt(fsel.value, 10) || 19); };
+    fw.appendChild(fsel);
+    body.appendChild(fw);
+    body.appendChild(el('div', {
+      textContent: '字放大後版面不變，但每頁能放的列數會變少，可能多印幾張。'
+    }, 'font-size:11px;color:#999;margin-bottom:10px'));
+
+    /* --- 商店名稱對照 --- */
+    var shopBox = el('details', null, 'margin-bottom:12px;border:1px solid #e0e0e0;border-radius:6px;padding:6px 10px');
+    body.appendChild(shopBox);
+    function fillShopBox() {
+      shopBox.innerHTML = '';
+      shopBox.appendChild(el('summary', { textContent: '商店代號 → 名稱（點開可修改）' },
+        'cursor:pointer;font-size:13px;color:#2c3e50'));
+      var codes = {}, k;
+      if (ST.recs) groupByShop(ST.recs)._order.forEach(function (c) { codes[c] = 1; });
+      R4.shops.forEach(function (s) { codes[s.value] = 1; });
+      var list = Object.keys(codes).sort(), inputs = {};
+      if (!list.length) { shopBox.style.display = 'none'; return; }
+      shopBox.style.display = '';
+      list.forEach(function (code) {
+        var row = el('div', null, 'display:flex;gap:8px;align-items:center;margin:6px 0');
+        row.appendChild(el('span', { textContent: code }, 'width:38px;font-weight:bold;color:#555'));
+        var inp = el('input', { type: 'text', value: shops[code] || '' },
+          'flex:1;padding:4px 6px;border:1px solid #ccc;border-radius:4px;font-size:13px');
+        inp.placeholder = '商店名稱';
+        inputs[code] = inp;
+        row.appendChild(inp);
+        shopBox.appendChild(row);
+      });
+      var bSave = el('button', { textContent: '儲存名稱' },
+        'margin:6px 0 2px;padding:5px 12px;border:0;border-radius:5px;background:#27ae60;color:#fff;cursor:pointer;font-size:13px');
+      bSave.onclick = function () {
+        var m = loadShops();
+        for (var c in inputs) { var v = inputs[c].value.trim(); if (v) m[c] = v; }
+        saveShops(m); shops = m;
+        bSave.textContent = '已儲存 ✓';
+        setTimeout(function () { bSave.textContent = '儲存名稱'; }, 1500);
+      };
+      shopBox.appendChild(bSave);
+    }
+
+    /* --- 共用小工具 --- */
+    function fillSelect(sel, values, allText) {
+      var keep = sel.value;
+      sel.innerHTML = '';
+      sel.appendChild(el('option', { value: '', textContent: allText }));
+      values.forEach(function (v) {
+        sel.appendChild(el('option', {
+          value: v.value === undefined ? v : v.value,
+          textContent: v.label === undefined ? v : v.label
+        }));
+      });
+      sel.value = keep;
+      if (sel.selectedIndex < 0) sel.selectedIndex = 0;
+    }
+    function makeSelect(label, values, allText) {
+      var wrap = el('div', null, 'display:flex;gap:6px;align-items:center;margin:6px 0 10px;font-size:13px');
+      wrap.appendChild(el('span', { textContent: label }, 'color:#666'));
+      var s = el('select', null, 'flex:1;padding:4px;border:1px solid #ccc;border-radius:4px;font-size:13px');
+      fillSelect(s, values, allText);
+      wrap.appendChild(s);
+      return { wrap: wrap, sel: s, all: allText };
+    }
+    function section(title, desc, selCtl, btnText, color, handler) {
+      var box = el('div', null, 'border:1px solid #dde3ea;border-radius:8px;padding:10px;margin-bottom:10px');
+      box.appendChild(el('div', { textContent: title }, 'font-weight:bold;color:#2c3e50'));
+      box.appendChild(el('div', { textContent: desc }, 'font-size:12px;color:#777;margin-bottom:4px'));
+      if (selCtl) box.appendChild(selCtl.wrap);
+      var b = el('button', { textContent: btnText },
+        'width:100%;padding:8px;border:0;border-radius:6px;background:' + color +
+        ';color:#fff;font-weight:bold;cursor:pointer;font-size:14px');
+      b.onclick = handler;
+      box.appendChild(b);
+      body.appendChild(box);
+      return box;
+    }
+
+    /* --- ①②③ --- */
+    var boxA = el('div', null, '');
+    body.appendChild(boxA);
+    var f1 = makeSelect('班級', [], '全部班級（每班一頁）');
+    var f2 = makeSelect('商店', [], '全部商店（每店一頁）');
+    var f3 = makeSelect('商店', [], '全部商店（每店一頁）');
+    var needA = el('div', {
+      innerHTML: '報表 ①②③ 要在「<b>班級訂餐商品統計表</b>」那一頁從「⚡ 強化包」開才會出現。'
+    }, 'border:1px dashed #ccd;border-radius:8px;padding:10px;margin-bottom:10px;font-size:12px;color:#777');
+
+    (function () {
+      var save = body;
+      body = boxA;
+      section('① 班級領餐單', '給各班領餐同學：商店名稱＋合併儲存格，分班分頁',
+        f1, '產生報表 ①', '#2980b9', function () {
+          if (!ST.recs || !ST.recs.length) { alert('這一天沒有訂餐資料，沒有東西可以印。'); return; }
+          var h = buildReport1(ST.recs, shops, ST.date, f1.sel.value);
+          if (!h) { alert('沒有資料'); return; }
+          showReport(h, '① 班級領餐單　' + ST.date);
+        });
+      section('② 商家分班配送單', '給商家裝袋：該店要出給每個班級的品項數量',
+        f2, '產生報表 ②', '#8e44ad', function () {
+          if (!ST.recs || !ST.recs.length) { alert('這一天沒有訂餐資料，沒有東西可以印。'); return; }
+          var h = buildReport2(ST.recs, shops, ST.date, f2.sel.value);
+          if (!h) { alert('沒有資料'); return; }
+          showReport(h, '② 商家分班配送單　' + ST.date);
+        });
+      section('③ 商家製作總表', '給商家備餐：該店當日各品項要做的總數量',
+        f3, '產生報表 ③', '#c0392b', function () {
+          if (!ST.recs || !ST.recs.length) { alert('這一天沒有訂餐資料，沒有東西可以印。'); return; }
+          var h = buildReport3(ST.recs, shops, ST.date, f3.sel.value);
+          if (!h) { alert('沒有資料'); return; }
+          showReport(h, '③ 商家製作總表　' + ST.date);
+        });
+      body = save;
+    })();
+    body.insertBefore(needA, boxA);
+
+    /* --- ④ --- */
+    var box4 = null, f4 = null, stat4 = null, bar4 = null, barIn = null,
+      bTest = null, bRun = null, bStop = null, bMake = null;
+
+    box4 = el('div', null, 'border:2px solid #16a085;border-radius:8px;padding:10px;margin-bottom:10px');
+    box4.appendChild(el('div', { textContent: '④ 班級訂購明細' }, 'font-weight:bold;color:#16a085'));
+    box4.appendChild(el('div', {
+      textContent: '含座號姓名，依商店分段、段內按座號排序。需要逐班向系統查詢，會花幾分鐘。'
+    }, 'font-size:12px;color:#777;margin-bottom:6px'));
+    f4 = makeSelect('班級', [], '全部班級（每班一頁）');
+    box4.appendChild(f4.wrap);
+    stat4 = el('div', { textContent: '尚未讀取' },
+      'font-size:12px;color:#555;background:#f4f7f9;border-radius:5px;padding:6px 8px;margin:6px 0');
+    box4.appendChild(stat4);
+    bar4 = el('div', null, 'margin-bottom:8px;display:none');
+    bar4.className = 'orp-track';
+    barIn = el('div', null, 'height:100%;width:0%;background:#16a085;border-radius:4px');
+    bar4.appendChild(barIn); box4.appendChild(bar4);
+    bTest = el('button', { textContent: '先試跑一班' },
+      'width:100%;padding:7px;border:0;border-radius:6px;background:#7f8c8d;color:#fff;font-size:13px;cursor:pointer;margin-bottom:6px');
+    bRun = el('button', { textContent: '開始讀取全部班級' },
+      'width:100%;padding:8px;border:0;border-radius:6px;background:#16a085;color:#fff;font-weight:bold;font-size:14px;cursor:pointer');
+    bStop = el('button', { textContent: '停止' },
+      'width:100%;padding:7px;border:0;border-radius:6px;background:#c0392b;color:#fff;font-size:13px;cursor:pointer;margin-top:6px;display:none');
+    bMake = el('button', { textContent: '產生報表 ④' },
+      'width:100%;padding:8px;border:0;border-radius:6px;background:#16a085;color:#fff;font-weight:bold;font-size:14px;cursor:pointer;margin-top:6px;display:none');
+    box4.appendChild(bTest); box4.appendChild(bRun); box4.appendChild(bStop); box4.appendChild(bMake);
+    var need4 = el('div', {
+      innerHTML: '報表 ④ 要在「<b>訂餐查詢(明細)</b>」那一頁從「⚡ 強化包」開才會出現。'
+    }, 'border:1px dashed #ccd;border-radius:8px;padding:10px;margin-bottom:10px;font-size:12px;color:#777');
+    body.appendChild(need4);
+    body.appendChild(box4);
+
+    function prog(msg, i, n) {
+      stat4.textContent = msg;
+      bar4.style.display = 'block';
+      setBar(barIn, (i && n) ? Math.round(i / n * 100) : null);
+    }
+    function idle() {
+      R4.running = false;
+      r4DropFrame();
+      bStop.style.display = 'none';
+      bRun.disabled = false; bTest.disabled = false;
+      bRun.style.opacity = bTest.style.opacity = '1';
+      bar4.style.display = 'none';
+      barIn.className = '';
+    }
+    function finish(rows) {
+      idle();
+      R4.rows = rows;
+      var cls = {};
+      rows.forEach(function (r) { cls[r.cls] = 1; });
+      var n = rows.reduce(function (a, r) { return a + r.qty; }, 0);
+      var modeTxt = { G: '清單為準，報表補座號' }[R4.mode] || '';
+      if (!rows.length) {
+        stat4.innerHTML = '<span style="color:#c0392b">這一天沒有任何訂餐，沒有東西可以印。</span>' +
+          (R4.warnings.length ? '<br><span style="color:#c0392b">⚠ ' + esc(R4.warnings[0]) + '</span>' : '');
+        bMake.style.display = 'none';
+        return;
+      }
+      stat4.innerHTML = '讀到 <b>' + Object.keys(cls).length + '</b> 個班級、<b>' + n + '</b> 份餐點' +
+        (modeTxt ? '<br><span style="color:#888">查詢方式：' + modeTxt + '</span>' : '') +
+        (R4.warnings.length ? '<br><span style="color:#c0392b">⚠ ' + esc(R4.warnings[0]) +
+          (R4.warnings.length > 1 ? '（另有 ' + (R4.warnings.length - 1) + ' 則提醒）' : '') + '</span>' : '');
+      bMake.style.display = rows.length ? 'block' : 'none';
+    }
+    function start(onlyClass) {
+      if (R4.running) return;
+      if (!R4.doc || !R4.doc.body) { alert('查詢頁已經換掉了，請重新整理後再從「⚡ 強化包」開一次。'); return; }
+      R4.running = true;
+      bRun.disabled = true; bTest.disabled = true;
+      bRun.style.opacity = bTest.style.opacity = '.5';
+      bStop.style.display = 'block';
+      bMake.style.display = 'none';
+      prog('準備中…');
+      r4Collect(prog, onlyClass).then(finish).catch(function (e) {
+        idle();
+        stat4.innerHTML = '<span style="color:#c0392b">讀取失敗：' + esc((e && e.message) || e) + '</span>';
+      });
+    }
+    bTest.onclick = function () {
+      var c = f4.sel.value || (R4.classes[0] && R4.classes[0].value);
+      if (!c) { alert('沒有可用的班級'); return; }
+      start(c);
+    };
+    bRun.onclick = function () { start(f4.sel.value || null); };
+    bStop.onclick = function () { R4.cancel = true; stat4.textContent = '停止中…'; };
+    bMake.onclick = function () {
+      if (!R4.rows || !R4.rows.length) { alert('還沒有資料'); return; }
+      var h = buildReport4(R4.rows, loadShops(), R4.date || ST.date, '');
+      if (!h) { alert('沒有資料'); return; }
+      showReport(h, '④ 班級訂購明細　' + (R4.date || ST.date));
+      if (R4.warnings.length) {
+        setTimeout(function () { alert('提醒：\n\n' + R4.warnings.join('\n')); }, 400);
+      }
+    };
+
+    /* --- 依目前頁面顯示 / 隱藏區塊，並更新資訊 --- */
+    function render(flash) {
+      var hasA = !!ST.recs, hasB = !!(R4.doc && R4.classes.length);
+      var emptyA = hasA && !ST.recs.length;
+      boxA.style.display = hasA ? '' : 'none';
+      needA.style.display = hasA ? 'none' : '';
+      box4.style.display = hasB ? '' : 'none';
+      need4.style.display = hasB ? 'none' : '';
+
+      var lines = [];
+      lines.push('取餐日期 <b>' + esc(ST.date || '（未偵測到）') + '</b>');
+      if (hasA) {
+        var bc = groupByClass(ST.recs), bs = groupByShop(ST.recs);
+        var tq = ST.recs.reduce(function (a, r) { return a + r.qty; }, 0);
+        lines.push(emptyA
+          ? '<span style="color:#c0392b">統計表：這一天<b>沒有任何訂餐</b></span>'
+          : '統計表：<b>' + bc._order.length + '</b> 班、<b>' + bs._order.length +
+            '</b> 店、<b>' + tq + '</b> 份');
+        fillSelect(f1.sel, bc._order, f1.all);
+        fillSelect(f2.sel, bs._order, f2.all);
+        fillSelect(f3.sel, bs._order, f3.all);
+      }
+      [].slice.call(boxA.querySelectorAll('button')).forEach(function (b) {
+        b.disabled = !!emptyA;
+        b.style.opacity = emptyA ? '.45' : '1';
+        b.style.cursor = emptyA ? 'not-allowed' : 'pointer';
+      });
+      if (hasB) {
+        lines.push('明細頁：可讀取 <b>' + R4.classes.length + '</b> 個班級');
+        fillSelect(f4.sel, R4.classes, '全部 ' + R4.classes.length + ' 班（每班一頁）');
+      }
+      if (flash) lines.push('<span style="color:#27ae60">✓ ' + esc(flash) + '</span>');
+      infoBox.innerHTML = lines.join('<br>');
+      fillShopBox();
+    }
+
+    /* --- 重新查詢：把日期送進頁面，重新拿資料，面板不用關掉 --- */
+    var lastApplied = '';
+    function applyDate(d) {
+      if (!/^\d{4}\/\d{1,2}\/\d{1,2}$/.test(d)) {
+        alert('日期格式請用 2026/09/01 這種寫法。');
+        return;
+      }
+      var did = false;
+
+      // 明細頁（報表④）：直接改查詢條件，不必動畫面
+      if (R4.doc && R4.names.TextBox1) {
+        [['TextBox1', d], ['TextBox3', d]].forEach(function (pair) {
+          var nm = R4.names[pair[0]];
+          if (!nm) return;
+          R4.fields[nm] = pair[1];
+          var e = R4.doc.querySelector('[name="' + nm + '"]');
+          if (e) e.value = pair[1];
+        });
+        R4.date = d;
+        R4.rows = null;
+        bMake.style.display = 'none';
+        stat4.textContent = '日期已改為 ' + d + '，請按下面的按鈕重新讀取。';
+        did = true;
+      }
+
+      // 統計表頁（報表①②③）：幫忙按下「價格統計查詢」，之後由輪詢自動接手
+      var t = (ST.table && ST.table.isConnected) ? ST.table : findStatTable();
+      if (t) {
+        ST.table = t;
+        var ok = statQuery(t.ownerDocument, d);
+        did = true;
+        if (ok) {
+          beginBusy('正在向系統查詢 ' + d + ' 的資料…');
+        } else {
+          alert('沒有在頁面上找到查詢按鈕，請手動按一次「價格統計查詢」，面板會自己更新。');
+        }
+      }
+
+      ST.date = d;
+      ST.want = d;
+      lastApplied = d;
+      if (!did) alert('這一頁沒有可以套用日期的地方。');
+      render(did ? '已套用日期 ' + d : '');
+    }
+
+    dBtn.onclick = function () { applyDate(readDate()); };
+    dInp.onchange = function () {
+      var d = readDate();
+      if (d && d !== lastApplied && d !== ST.date) applyDate(d);
+    };
+    dInp.onkeydown = function (e) { if (e.key === 'Enter') { e.preventDefault(); applyDate(readDate()); } };
+
+    /* --- 輪詢：頁面自己重查或換頁後，面板自動跟上，不必再從「⚡ 強化包」開一次 --- */
+    function tryRefreshStat() {
+      var nt = findStatTable();
+      if (!nt) return false;
+      var sig = nt.rows.length + '|' + (findDate() || '');
+      if (nt === ST.table && sig === ST.sig) return false;
+      var nr = parseTable(nt);
+      // 沒有任何訂餐的日子會回傳空陣列 —— 那也是有效結果，不能當成「還沒讀到」
+      if (!nr) return false;
+      ST.table = nt;
+      ST.sig = sig;
+      ST.recs = nr;
+      ST.date = findDate() || ST.date;
+      writeDate(ST.date);
+      lastApplied = ST.date;
+      return true;
+    }
+
+    var tick = 0;
+    window.__orderReportPoll = setInterval(function () {
+      if (!document.getElementById(PANEL_ID)) {
+        clearInterval(window.__orderReportPoll);
+        return;
+      }
+      tick++;
+      var changed = '';
+      var busy = busyRow.style.display !== 'none';
+
+      // 統計表：舊表格被換掉、或正在等查詢結果時，就重讀
+      if ((busy && tick % 2 === 0) || !ST.table || !ST.table.isConnected || tick % 6 === 0) {
+        if (tryRefreshStat()) {
+          changed = ST.recs.length ? '統計表資料已更新' : '這一天沒有訂餐資料';
+          endBusy();
+        } else if (busy && ST.want && findDate() === ST.want) {
+          // 資料已經回來了（頁面上的取餐日期就是我們要的），只是這天完全沒有訂餐
+          if (!ST.recs || ST.recs.length) ST.recs = [];
+          changed = '這一天沒有訂餐資料';
+          endBusy();
+        }
+      }
+
+      // 明細頁：換頁後重新接上，不必再從「⚡ 強化包」開一次
+      if (!R4.running && tick % 5 === 0) {
+        var sd = findSearchDoc();
+        if (sd && sd !== R4.doc) {
+          r4Init(sd);
+          R4.rows = null;
+          bMake.style.display = 'none';
+          if (R4.date) { ST.date = R4.date; writeDate(R4.date); lastApplied = R4.date; }
+          changed = changed ? '資料已更新' : '明細頁已重新接上';
+        }
+      }
+
+      if (changed) render(changed);
+    }, 500);
+
+    body.appendChild(el('div', {
+      textContent: '※ 換日期直接用上面的欄位，面板會自己跟上，不用關掉重開。'
+    }, 'font-size:12px;color:#999;margin-top:2px'));
+
+    document.body.appendChild(p);
+    render('');
+  }
+
+  /* ---------- 進入點 ---------- */
+
+  var statTable = findStatTable();
+  var recs = statTable ? parseTable(statTable) : null;
+
+  var sdoc = findSearchDoc();
+  if (sdoc) r4Init(sdoc);
+
+  if (!recs && !sdoc) {
+    alert('這一頁沒有可以用的資料。\n\n' +
+      '報表 ①②③：請到「報表管理 → 班級訂餐商品統計表」，選日期後按「價格統計查詢」。\n' +
+      '報表 ④　：請到「報表管理 → 訂餐查詢(明細)」，選好日期。\n\n' +
+      '等畫面出來後再從「⚡ 強化包」開一次。');
+    return;
+  }
+  buildPanel(recs, findDate() || R4.date, !!sdoc);
 })();
 
 } }

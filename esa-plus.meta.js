@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         校務系統強化包
 // @namespace    esa-plus.c001-ZHSH
-// @version      2026.12.8.1551
-// @description  新北市校務行政系統與 e-school 訂餐後台的加強功能：假單快速審核、場地批次預約、陳情案件批次匯出、選社結果匯出、批次編輯商品
+// @version      2026.12.8.1552
+// @description  新北市校務行政系統與 e-school 訂餐後台的加強功能：假單快速審核、場地批次預約、陳情案件批次匯出、選社結果匯出、批次編輯商品、訂餐報表產生器
 // @match        https://esa.ntpc.edu.tw/*
 // @match        *://e-school.tw/*
 // @match        *://*.e-school.tw/*
