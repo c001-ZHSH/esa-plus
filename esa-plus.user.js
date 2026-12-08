@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         校務系統強化包
 // @namespace    esa-plus.c001-ZHSH
-// @version      2026.12.8.740
-// @description  新北市校務行政系統的加強功能：假單快速審核
+// @version      2026.12.8.800
+// @description  新北市校務行政系統的加強功能：假單快速審核、場地批次預約、陳情案件批次匯出、選社結果匯出
 // @match        https://esa.ntpc.edu.tw/*
 // @noframes
 // @grant        none
+// @sandbox      JavaScript
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/c001-ZHSH/esa-plus/main/esa-plus.meta.js
 // @downloadURL  https://raw.githubusercontent.com/c001-ZHSH/esa-plus/main/esa-plus.user.js
@@ -14,15 +15,17 @@
 (function () {
   'use strict';
   if (window.top !== window.self) return;
-  var PACK_VER = '2026.12.8.740';
+  if (window.__esaPlusLoaded) return;
+  window.__esaPlusLoaded = true;
+  var PACK_VER = '2026.12.8.800';
   var MODULES = [
-    { name: "假單快速審核", icon: "📝", run: function () {
+    { id: "lrv-root", name: "假單快速審核", icon: "📝", hint: "任何頁面都可以開", panel: "lrv-root", run: function () {
 (function () {
   var VER = '1.3';
   var ROOT_ID = 'lrv-root';
 
   if (location.hostname !== 'esa.ntpc.edu.tw') {
-    alert('請先登入新北市校務行政系統（esa.ntpc.edu.tw），再點這個書籤。');
+    alert('請先登入新北市校務行政系統（esa.ntpc.edu.tw），再從「⚡ 強化包」開這個功能。');
     return;
   }
   var old = document.getElementById(ROOT_ID);
@@ -75,7 +78,7 @@
       headers: { 'Content-type': 'application/json', 'Authorization': 'Bearer ' + tk, 'Accept': 'application/json' },
       body: JSON.stringify(body)
     }), 25000, '連線').then(function (r) {
-      if (r.status === 401 || r.status === 403) throw new Error('登入已逾時，請重新登入校務系統後再點書籤');
+      if (r.status === 401 || r.status === 403) throw new Error('登入已逾時，請重新登入校務系統後再從「⚡ 強化包」開一次');
       if (!r.ok) throw new Error('校務系統回應錯誤（HTTP ' + r.status + '）');
       return r.json();
     }).then(function (j) {
@@ -634,7 +637,7 @@
     if (img) {
       img.onerror = function () {
         $('lrv-pbody').innerHTML = '<div class="lrv-msg">這個瀏覽器無法顯示此圖片格式' + (f.kind === 'heic' ? '（iPhone 的 HEIC 照片，Chrome 不支援）' : '') +
-          '。<br>請按上方「存檔」後用「預覽程式」開啟，或改用 Safari 開校務系統再點書籤。</div>';
+          '。<br>請按上方「存檔」後用「預覽程式」開啟，或改用 Safari 開校務系統再從「⚡ 強化包」開一次。</div>';
       };
       img.onload = layoutImg;
       if (img.complete && img.naturalWidth) layoutImg();
@@ -1230,59 +1233,2172 @@
   load();
 })();
 
-} }
+} },
+{ id: "vbPanel", name: "場地批次預約", icon: "🏫", hint: "先進入【新】場地預約", panel: "vbPanel", run: function () {
+(function () {
+  'use strict';
+
+  var VER = '1.5';
+  var PANEL_ID = 'vbPanel';
+  var PENDING_KEY = 'vb_pending_restore';
+
+  if (document.getElementById(PANEL_ID)) {
+    document.getElementById(PANEL_ID).style.display = 'block';
+    return;
+  }
+
+  /* ---------- 找到頁面本身的 Angular 服務 ---------- */
+  var ds = null, mainScope = null;
+  var scopeEls = document.querySelectorAll('.ng-scope');
+  if (!window.angular) {
+    alert('找不到場地預約系統。\n請先進入校務系統的「【新】場地預約」頁面，再從「⚡ 強化包」開這個功能。');
+    return;
+  }
+  for (var i = 0; i < scopeEls.length; i++) {
+    var inj = angular.element(scopeEls[i]).injector();
+    if (!ds && inj && inj.has('webClassmgtDatas')) ds = inj.get('webClassmgtDatas');
+    var s = angular.element(scopeEls[i]).scope();
+    if (!mainScope && s && s.main && s.main.ca && s.main.ca.id) mainScope = s;
+    if (ds && mainScope) break;
+  }
+  if (!ds || !mainScope) {
+    alert('找不到場地預約系統。\n請先進入校務系統的「【新】場地預約」頁面，再從「⚡ 強化包」開這個功能。');
+    return;
+  }
+  var main = mainScope.main;
+
+  /* ---------- 小工具 ---------- */
+  function $(sel, root) { return (root || panel).querySelector(sel); }
+  function el(tag, attrs, text) {
+    var e = document.createElement(tag);
+    if (attrs) for (var k in attrs) {
+      if (k === 'style') e.style.cssText = attrs[k];
+      else if (k === 'class') e.className = attrs[k];
+      else e.setAttribute(k, attrs[k]);
+    }
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function withTimeout(p, ms, label) {
+    return Promise.race([
+      Promise.resolve(p),
+      new Promise(function (_, rej) { setTimeout(function () { rej(new Error(label + '逾時（' + ms / 1000 + ' 秒沒有回應）')); }, ms); })
+    ]);
+  }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function ymd(d) { return '' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()); }
+  function parseYmd(s) { return new Date(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8)); }
+  var WEEK = ['日', '一', '二', '三', '四', '五', '六'];
+  function rocDate(s) {
+    var d = parseYmd(s);
+    return (d.getFullYear() - 1911) + '-' + s.slice(4, 6) + '-' + s.slice(6, 8) + '(' + WEEK[d.getDay()] + ')';
+  }
+  function hm(t) { return t.slice(0, 2) + ':' + t.slice(2, 4); }
+  function norm01(v) { return v === '1' ? '1' : '0'; }
+
+  /* ---------- 呼叫系統 API ---------- */
+  function apiListVenues() {
+    return withTimeout(ds.select('lsnsub', { start: 1, end: 999 }), 20000, '讀取場地清單').then(function (r) { return r.list || []; });
+  }
+  function apiCheck(venueId, date, stime, etime) {
+    return withTimeout(new Promise(function (res, rej) {
+      ds.scadat_ischeck({ method: 'format2', lsnsubid: venueId, scadat_date: date, scadat_date_end: date, stime: stime, etime: etime, _orig: true },
+        function (d) { res(d); }, function (e) { rej(new Error('檢核失敗')); });
+    }), 15000, '檢核');
+  }
+  // 查某場地某天的預約（用來告訴使用者是被誰、哪個時段佔走）
+  function apiDayBookings(venueId, date) {
+    return withTimeout(new Promise(function (res) {
+      ds.getClassmgtScadat({ lsnsubid: venueId, scadat_date: date, scadat_date_end: date, _orig: true },
+        function (d) { res((d && d.list) || []); }, function () { res([]); });
+    }), 15000, '查詢既有預約').catch(function () { return []; });
+  }
+  function conflictNote(venueId, slot) {
+    return apiDayBookings(venueId, slot.date).then(function (list) {
+      var hits = list.filter(function (x) {
+        return x.lsnsubchk !== '2' && x.lsnsubchk !== '3' && x.stime < slot.etime && slot.stime < x.etime;
+      }).map(function (x) {
+        return hm(x.stime) + '～' + hm(x.etime) + ' ' + (x.title || '') + (x.creatoridtxt ? '（' + x.creatoridtxt + '）' : '');
+      });
+      return hits.length ? '已被借用：' + hits.join('；') : '已被借用（可能是課表上的課，或審核中的申請）';
+    });
+  }
+  function apiInsert(para) {
+    return withTimeout(new Promise(function (res, rej) {
+      ds.insetClassmgtScadat2(para, function (d) { res(d); }, function (e) { rej(new Error('送出失敗（HTTP ' + (e && e.status) + '）')); });
+    }), 20000, '送出預約');
+  }
+  function apiUpdateVenue(para) {
+    return withTimeout(ds.update('lsnsub', para), 15000, '修改場地設定');
+  }
+  function getMyParticipant() {
+    var key = main.config && main.config.disable_rfid ? 'uuid' : 'dept_id';
+    return withTimeout(ds.select('schdept', {}), 15000, '讀取處室').then(function (r) {
+      var depts = r.list || [];
+      var dept = null;
+      for (var i = 0; i < depts.length; i++) {
+        if (depts[i][key] === main.myDeptID || depts[i].uuid === main.myDeptID) { dept = depts[i]; break; }
+      }
+      if (!dept) throw new Error('找不到您的處室');
+      var p = {}; p[key] = dept[key];
+      return withTimeout(new Promise(function (res, rej) {
+        ds.getTeasrvBySchdept(p, res, function () { rej(new Error('讀取處室人員失敗')); });
+      }), 15000, '讀取處室人員');
+    }).then(function (teas) {
+      var myId = +main.ca.id;
+      for (var i = 0; i < teas.length; i++) {
+        if (teas[i].teaid === myId) return { idno: teas[i].idno, name: teas[i].teaname, usertype: 'sch' };
+      }
+      throw new Error('在處室名單裡找不到您本人');
+    });
+  }
+
+  /* ---------- 場地設定：跟「修改 → 儲存」送出的欄位一模一樣 ---------- */
+  function buildVenuePara(v, override) {
+    var cycle = v.no_reserve_type === '3' && v.not_reserve_stime5;
+    var p = {
+      lsnsub_id: v.id,
+      classroom: v.classroom,
+      classplace: v.classplace,
+      teaid: v.teaid,
+      mode: v.mode,
+      status: norm01(v.status),
+      r_open: norm01(v.r_open),
+      clsnum: v.clsnum,
+      connum: v.connum,
+      equipment: v.equipment,
+      classrule: v.classrule,
+      term: v.term || '0',
+      classroom_type: v.classroom_type,
+      disable_notify: v.disable_notify,
+      term_date: v.term_date,
+      term_sdate: v.term_sdate,
+      not_reserve_stime5: cycle ? v.not_reserve_stime5 : null,
+      not_reserve_etime5: cycle ? v.not_reserve_etime5 : null,
+      classid: v.classid
+    };
+    if (override) for (var k in override) p[k] = override[k];
+    return p;
+  }
+  function sameSetting(a, b) {
+    return a.mode === b.mode && (a.term || '0') === (b.term || '0') &&
+      (a.term_date || '') === (b.term_date || '') && (a.term_sdate || '') === (b.term_sdate || '') &&
+      norm01(a.status) === norm01(b.status) && norm01(a.r_open) === norm01(b.r_open) &&
+      String(a.teaid) === String(b.teaid);
+  }
+  function hasNoReservePeriods(v) {
+    return (v.no_reserve_periods && v.no_reserve_periods.length) || v.no_reserve_type;
+  }
+  function isOpenMode(m) { return m === '3' || m === '4'; } // 彈性時間開放預約 / 彈性時間審核預約
+  function unlockOverride(v) {
+    var o = { term: '0', term_date: undefined, term_sdate: undefined };
+    if (!isOpenMode(v.mode)) o.mode = '3';
+    return o;
+  }
+  // 依系統的算法：本週日的前一天 + term 週
+  function limitDate(v) {
+    var t = v.term || '0';
+    if (t === '0') return null;
+    if (t === '-1') return v.term_date || null;
+    var d = new Date(); d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() - d.getDay() - 1 + 7 * (+t));
+    return ymd(d);
+  }
+  function needUnlock(v, date) {
+    if (!isOpenMode(v.mode)) return true;
+    if ((v.term || '0') === '-1' && v.term_sdate && date < v.term_sdate) return true;
+    var lim = limitDate(v);
+    return !!(lim && date > lim);
+  }
+  function modeLabel(v) {
+    if (v.mode === '0') return { t: '不開放', c: '#c0392b' };
+    if (v.mode === '1' || v.mode === '2') return { t: '依課表', c: '#8e44ad' };
+    var t = v.term || '0';
+    var tail = v.mode === '4' ? '審核制' : '';
+    if (t === '0') return { t: (tail || '開放') + '・不限期', c: '#27ae60' };
+    if (t === '-1') return { t: (tail ? tail + '・' : '') + '指定期間', c: '#d35400' };
+    return { t: (tail ? tail + '・' : '') + t + '週內', c: '#d35400' };
+  }
+
+  /* ---------- 暫開 / 還原（含落地保險） ---------- */
+  function loadPending() {
+    try { return JSON.parse(localStorage.getItem(PENDING_KEY) || '{}'); } catch (e) { return {}; }
+  }
+  function savePending(obj) {
+    try {
+      if (Object.keys(obj).length) localStorage.setItem(PENDING_KEY, JSON.stringify(obj));
+      else localStorage.removeItem(PENDING_KEY);
+    } catch (e) { /* 存不了也照樣跑，只是少一層保險 */ }
+  }
+  function markPending(v) { var p = loadPending(); p[v.id] = v; savePending(p); }
+  function clearPending(id) { var p = loadPending(); delete p[id]; savePending(p); }
+
+  // 還原並重新讀取確認；失敗會重試，最多 3 次
+  function restoreVenue(orig, onSent) {
+    var attempt = 0;
+    function once() {
+      attempt++;
+      return apiUpdateVenue(buildVenuePara(orig)).then(function () {
+        if (onSent) onSent();
+        return apiListVenues();
+      }).then(function (list) {
+        var now = null;
+        for (var i = 0; i < list.length; i++) if (list[i].id === orig.id) now = list[i];
+        if (!now || !sameSetting(now, orig)) throw new Error('還原後讀回來的設定不一致');
+        clearPending(orig.id);
+        return true;
+      }).catch(function (e) {
+        if (attempt < 3) return sleep(800).then(once);
+        throw e;
+      });
+    }
+    return once();
+  }
+
+  /* ---------- 面板 ---------- */
+  var css = el('style', null,
+    '#' + PANEL_ID + '{position:fixed;top:60px;right:16px;width:560px;max-width:calc(100vw - 32px);max-height:calc(100vh - 80px);overflow:auto;' +
+    'z-index:2147483000;background:#fff;border:2px solid #2c7be5;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.25);' +
+    'font:14px/1.5 "PingFang TC","Microsoft JhengHei",sans-serif;color:#222}' +
+    '#' + PANEL_ID + ' *{box-sizing:border-box}' +
+    '#' + PANEL_ID + ' .vb-head{position:sticky;top:0;background:#2c7be5;color:#fff;padding:8px 12px;display:flex;align-items:center;gap:8px;z-index:2}' +
+    '#' + PANEL_ID + ' .vb-head b{flex:1;font-size:16px}' +
+    '#' + PANEL_ID + ' .vb-x{background:none;border:0;color:#fff;font-size:22px;cursor:pointer;line-height:1}' +
+    '#' + PANEL_ID + ' .vb-sec{padding:10px 12px;border-bottom:1px solid #e5e9f0}' +
+    '#' + PANEL_ID + ' .vb-sec h4{margin:0 0 6px;font-size:14px;color:#2c7be5}' +
+    '#' + PANEL_ID + ' .vb-venues{max-height:220px;overflow:auto;border:1px solid #dde3ec;border-radius:6px;padding:4px 6px}' +
+    '#' + PANEL_ID + ' .vb-venues label{display:flex;align-items:center;gap:6px;padding:2px 0;cursor:pointer}' +
+    '#' + PANEL_ID + ' .vb-tag{font-size:12px;color:#fff;border-radius:4px;padding:0 5px;white-space:nowrap}' +
+    '#' + PANEL_ID + ' input[type=text],#' + PANEL_ID + ' input[type=date],#' + PANEL_ID + ' select,#' + PANEL_ID + ' textarea{font-size:14px;padding:4px 6px;border:1px solid #c5ccd6;border-radius:5px}' +
+    '#' + PANEL_ID + ' .vb-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:4px 0}' +
+    '#' + PANEL_ID + ' button.vb-btn{font-size:14px;border:0;border-radius:5px;padding:6px 12px;cursor:pointer;color:#fff;background:#2c7be5}' +
+    '#' + PANEL_ID + ' button.vb-btn:disabled{opacity:.5;cursor:default}' +
+    '#' + PANEL_ID + ' button.vb-green{background:#27ae60}' +
+    '#' + PANEL_ID + ' button.vb-gray{background:#8592a3}' +
+    '#' + PANEL_ID + ' button.vb-red{background:#c0392b}' +
+    '#' + PANEL_ID + ' .vb-slots span{display:inline-flex;align-items:center;gap:4px;background:#eef4ff;border:1px solid #c9dcff;border-radius:12px;padding:1px 8px;margin:2px}' +
+    '#' + PANEL_ID + ' .vb-slots a{color:#c0392b;cursor:pointer;text-decoration:none;font-weight:bold}' +
+    '#' + PANEL_ID + ' table{border-collapse:collapse;width:100%;font-size:13px}' +
+    '#' + PANEL_ID + ' td,#' + PANEL_ID + ' th{border:1px solid #dde3ec;padding:3px 6px;text-align:left;vertical-align:top}' +
+    '#' + PANEL_ID + ' th{background:#f3f6fa}' +
+    '#' + PANEL_ID + ' .ok{color:#1e8449;font-weight:bold}' +
+    '#' + PANEL_ID + ' .warn{color:#b9770e;font-weight:bold}' +
+    '#' + PANEL_ID + ' .bad{color:#c0392b;font-weight:bold}' +
+    '#' + PANEL_ID + ' tr.skip td{background:#fff8e1}' +
+    '#' + PANEL_ID + ' tr.fail td{background:#fdecea}' +
+    '#' + PANEL_ID + ' .vb-alarm{background:#c0392b;color:#fff;padding:10px 12px}' +
+    '#' + PANEL_ID + ' .vb-alarm button{margin-top:6px;background:#fff;color:#c0392b;font-weight:bold}' +
+    '#' + PANEL_ID + ' .vb-sum{padding:8px 10px;border-radius:6px;margin-bottom:6px;font-weight:bold}' +
+    '#' + PANEL_ID + ' .vb-log{font-size:12px;color:#555;white-space:pre-wrap;max-height:120px;overflow:auto;background:#f8f9fb;border-radius:5px;padding:4px 6px;margin-top:6px}'
+  );
+  document.head.appendChild(css);
+
+  var panel = el('div', { id: PANEL_ID });
+  panel.innerHTML =
+    '<div class="vb-head"><b>場地批次預約 v' + VER + '</b><button class="vb-x" title="關閉">×</button></div>' +
+    '<div class="vb-alarm-box"></div>' +
+    '<div class="vb-sec"><h4>① 勾選場地（可複選）</h4>' +
+    '  <div class="vb-row"><input type="text" class="vb-filter" placeholder="輸入關鍵字篩選，例如 電腦、4F" style="flex:1">' +
+    '  <button class="vb-btn vb-gray vb-none">全不選</button></div>' +
+    '  <div class="vb-venues">讀取場地清單中…</div>' +
+    '  <div style="font-size:12px;color:#666;margin-top:4px">橘色＝有預約期限；紅色＝不開放預約。這兩種若超出限制，送出時會<b>暫時開放約 1～2 秒</b>，預約完立刻改回。</div>' +
+    '</div>' +
+    '<div class="vb-sec"><h4>② 選時段，加到勾選的場地</h4>' +
+    '  <div style="font-size:12px;color:#666;margin-bottom:4px">每個場地時段不同時：勾 A 場地 → 選時段 → 加入；改勾 B 場地 → 選另一個時段 → 加入。勾好幾個場地再加入，就是同時段一起借。</div>' +
+    '  <div class="vb-row">日期 <input type="date" class="vb-date">' +
+    '   <select class="vb-st"></select> 到 <select class="vb-et"></select></div>' +
+    '  <div class="vb-row"><label><input type="checkbox" class="vb-rep"> 每週重複，直到</label> <input type="date" class="vb-repend" disabled>' +
+    '   <button class="vb-btn vb-add">＋ 加入</button></div>' +
+    '  <div style="font-weight:bold;margin-top:6px">已加入的預約清單：</div>' +
+    '  <div class="vb-slots"></div>' +
+    '</div>' +
+    '<div class="vb-sec"><h4>③ 預約內容（所有場地共用）</h4>' +
+    '  <div class="vb-row"><span style="color:#c0392b;width:64px">預約事由</span><input type="text" class="vb-title" style="flex:1"></div>' +
+    '  <div class="vb-row"><span style="width:64px">預約說明</span><textarea class="vb-memo" rows="2" style="flex:1"></textarea></div>' +
+    '  <div class="vb-row"><span style="width:64px">通行人員</span><span class="vb-me">（讀取中…）</span></div>' +
+    '</div>' +
+    '<div class="vb-sec"><div class="vb-row">' +
+    '  <button class="vb-btn vb-check">檢核</button>' +
+    '  <button class="vb-btn vb-green vb-go">送出預約</button>' +
+    '  <span class="vb-status" style="color:#666"></span></div>' +
+    '  <div class="vb-result"></div>' +
+    '</div>';
+  document.body.appendChild(panel);
+
+  var state = { venues: [], pickedIds: {}, slots: [], running: false, me: null };
+
+  $('.vb-x').onclick = function () {
+    if (state.running) { alert('正在處理中，請等跑完再關閉。'); return; }
+    panel.style.display = 'none';
+  };
+  window.addEventListener('beforeunload', function (e) {
+    if (state.running) { e.preventDefault(); e.returnValue = ''; }
+  });
+
+  // 時間下拉：06:00～22:00，每 10 分鐘
+  (function fillTimes() {
+    var st = $('.vb-st'), et = $('.vb-et');
+    for (var h = 6; h <= 22; h++) for (var m = 0; m < 60; m += 10) {
+      if (h === 22 && m > 0) break;
+      var v = pad(h) + pad(m), t = pad(h) + ':' + pad(m);
+      st.appendChild(el('option', { value: v }, t));
+      et.appendChild(el('option', { value: v }, t));
+    }
+    st.value = '0810'; et.value = '1000';
+    var today = new Date();
+    $('.vb-date').value = today.getFullYear() + '-' + pad(today.getMonth() + 1) + '-' + pad(today.getDate());
+  })();
+
+  $('.vb-rep').onchange = function () { $('.vb-repend').disabled = !this.checked; };
+
+  /* ---------- 場地清單 ---------- */
+  function renderVenues() {
+    var box = $('.vb-venues'), kw = $('.vb-filter').value.trim().toLowerCase();
+    box.innerHTML = '';
+    state.venues.forEach(function (v) {
+      if (kw && v.classroom.toLowerCase().indexOf(kw) === -1) return;
+      var lab = el('label');
+      var cb = el('input', { type: 'checkbox' });
+      cb.checked = !!state.pickedIds[v.id];
+      cb.onchange = function () { if (cb.checked) state.pickedIds[v.id] = true; else delete state.pickedIds[v.id]; updateAddLabel(); };
+      var tag = modeLabel(v);
+      lab.appendChild(cb);
+      lab.appendChild(el('span', null, v.classroom));
+      lab.appendChild(el('span', { class: 'vb-tag', style: 'background:' + tag.c }, tag.t));
+      if (hasNoReservePeriods(v)) lab.appendChild(el('span', { class: 'vb-tag', style: 'background:#7f8c8d' }, '有未開放時段'));
+      box.appendChild(lab);
+    });
+    if (!box.children.length) box.textContent = '沒有符合的場地';
+  }
+  $('.vb-filter').oninput = renderVenues;
+  $('.vb-none').onclick = function () { state.pickedIds = {}; renderVenues(); updateAddLabel(); };
+  function updateAddLabel() {
+    var n = picked().length;
+    $('.vb-add').textContent = n ? '＋ 加入到勾選的 ' + n + ' 個場地' : '＋ 加入（請先勾場地）';
+  }
+  function venueById(id) {
+    for (var i = 0; i < state.venues.length; i++) if (state.venues[i].id === id) return state.venues[i];
+    return null;
+  }
+
+  function loadVenues() {
+    return apiListVenues().then(function (list) {
+      state.venues = list.slice(); // 沿用系統的排列順序（跟場地設定管理一樣）
+      renderVenues();
+    }).catch(function (e) { $('.vb-venues').textContent = '讀取場地清單失敗：' + e.message; });
+  }
+
+  /* ---------- 日期時段 ---------- */
+  function renderSlots() {
+    var box = $('.vb-slots');
+    box.innerHTML = '';
+    var groups = {}, order = [];
+    state.slots.forEach(function (sl) {
+      if (!groups[sl.venueId]) { groups[sl.venueId] = []; order.push(sl.venueId); }
+      groups[sl.venueId].push(sl);
+    });
+    order.forEach(function (vid) {
+      var v = venueById(vid);
+      var row = el('div', { style: 'margin:3px 0' });
+      row.appendChild(el('b', { style: 'margin-right:4px' }, (v ? v.classroom : '場地' + vid) + '：'));
+      groups[vid].sort(function (a, b) { return (a.date + a.stime).localeCompare(b.date + b.stime); });
+      groups[vid].forEach(function (sl) {
+        var chip = el('span', null, rocDate(sl.date) + ' ' + hm(sl.stime) + '～' + hm(sl.etime) + ' ');
+        var x = el('a', { title: '移除' }, '×');
+        x.onclick = function () { state.slots.splice(state.slots.indexOf(sl), 1); renderSlots(); };
+        chip.appendChild(x);
+        row.appendChild(chip);
+      });
+      box.appendChild(row);
+    });
+    if (!state.slots.length) box.appendChild(el('div', { style: 'color:#999' }, '尚未加入任何預約'));
+    else {
+      var clr = el('a', { style: 'font-size:12px;color:#c0392b;cursor:pointer' }, '清空清單');
+      clr.onclick = function () { if (confirm('確定清空已加入的預約清單？')) { state.slots = []; renderSlots(); } };
+      box.appendChild(clr);
+    }
+  }
+  $('.vb-add').onclick = function () {
+    var d = $('.vb-date').value.replace(/-/g, ''), st = $('.vb-st').value, et = $('.vb-et').value;
+    var venues = picked();
+    if (!venues.length) { alert('請先在 ① 勾選要加入這個時段的場地'); return; }
+    if (!d) { alert('請選擇日期'); return; }
+    if (st >= et) { alert('結束時間要晚於開始時間'); return; }
+    var dates = [d];
+    if ($('.vb-rep').checked) {
+      var end = $('.vb-repend').value.replace(/-/g, '');
+      if (!end || end < d) { alert('請選擇「重複到」的日期（要在起始日期之後）'); return; }
+      var cur = parseYmd(d);
+      for (;;) {
+        cur.setDate(cur.getDate() + 7);
+        var s = ymd(cur);
+        if (s > end) break;
+        dates.push(s);
+      }
+    }
+    var added = 0, total = 0;
+    venues.forEach(function (v) {
+      dates.forEach(function (dd) {
+        total++;
+        var dup = state.slots.some(function (x) { return x.venueId === v.id && x.date === dd && x.stime < et && st < x.etime; });
+        if (!dup) { state.slots.push({ venueId: v.id, date: dd, stime: st, etime: et }); added++; }
+      });
+    });
+    if (added < total) alert('有 ' + (total - added) + ' 筆跟清單裡同場地的時段重疊，已略過。');
+    renderSlots();
+  };
+  renderSlots();
+  updateAddLabel();
+
+  /* ---------- 檢核 ---------- */
+  // 勾選狀態用場地 id 記，場地資料重新讀取後也不會跟畫面脫鉤
+  function picked() { return state.venues.filter(function (v) { return state.pickedIds[v.id]; }); }
+
+  // 回傳每一筆 {v, slot, verdict: 'ok'|'unlock'|'taken'|'closed'|'blocked'|'error', note}
+  function checkAll(onProgress) {
+    var jobs = [];
+    state.slots.forEach(function (sl) {
+      var v = venueById(sl.venueId);
+      if (v) jobs.push({ v: v, slot: sl });
+    });
+    var done = 0;
+    return jobs.reduce(function (p, job) {
+      return p.then(function () {
+        return apiCheck(job.v.id, job.slot.date, job.slot.stime, job.slot.etime).then(function (d) {
+          var info = d && d.extra && d.extra.reserve_info;
+          if (!info) { job.verdict = 'error'; job.note = '檢核沒有回傳結果'; }
+          else if (info.is_reserved) {
+            job.verdict = 'taken'; job.note = '已被借用';
+            return conflictNote(job.v.id, job.slot).then(function (n) { job.note = n; });
+          }
+          else if (info.not_reserve) { job.verdict = 'closed'; job.note = '該時段設定為不開放'; }
+          else if (needUnlock(job.v, job.slot.date)) {
+            if (hasNoReservePeriods(job.v)) { job.verdict = 'blocked'; job.note = '此場地有「未開放預約時段」設定，外掛不自動暫開，請手動處理'; }
+            else { job.verdict = 'unlock'; job.note = isOpenMode(job.v.mode) ? '超過預約期限，送出時會暫時開放' : '場地不開放預約，送出時會暫時開放'; }
+          } else { job.verdict = 'ok'; job.note = info.is_checking ? '可預約（已有審核中的申請）' : '可預約'; }
+        }).catch(function (e) { job.verdict = 'error'; job.note = e.message; })
+          .then(function () { done++; onProgress && onProgress(done, jobs.length); });
+      });
+    }, Promise.resolve()).then(function () { return jobs; });
+  }
+
+  var VERDICT_CLASS = { ok: 'ok', unlock: 'warn', taken: 'bad', closed: 'bad', blocked: 'bad', error: 'bad' };
+
+  function renderTable(rows, cols) {
+    var t = el('table'), tr = el('tr');
+    cols.forEach(function (c) { tr.appendChild(el('th', null, c)); });
+    t.appendChild(tr);
+    rows.forEach(function (r) {
+      var row = el('tr', r.rowClass ? { class: r.rowClass } : null);
+      r.cells.forEach(function (c, i) {
+        var td = el('td', null, c);
+        if (i === r.cells.length - 1 && r.cls) td.className = r.cls;
+        row.appendChild(td);
+      });
+      t.appendChild(row);
+    });
+    return t;
+  }
+
+  function validate(needTitle) {
+    if (!state.slots.length) { alert('預約清單是空的：請先勾場地、選時段，再按「加入」'); return false; }
+    if (needTitle && !$('.vb-title').value.trim()) { alert('請輸入預約事由'); $('.vb-title').focus(); return false; }
+    return true;
+  }
+  function setBusy(b, msg) {
+    state.running = b;
+    $('.vb-check').disabled = b; $('.vb-go').disabled = b;
+    $('.vb-status').textContent = msg || '';
+  }
+
+  $('.vb-check').onclick = function () {
+    if (!validate(false)) return;
+    setBusy(true, '檢核中…');
+    checkAll(function (d, n) { $('.vb-status').textContent = '檢核中… ' + d + '/' + n; }).then(function (jobs) {
+      var res = $('.vb-result');
+      res.innerHTML = '';
+      var c = { ok: 0, unlock: 0, skip: 0 };
+      jobs.forEach(function (j) {
+        if (j.verdict === 'ok') c.ok++; else if (j.verdict === 'unlock') c.unlock++; else c.skip++;
+      });
+      res.appendChild(el('div', { class: 'vb-sum', style: 'background:#eef4ff' },
+        '共 ' + jobs.length + ' 筆：可直接預約 ' + c.ok + '、需暫時開放 ' + c.unlock + '、會跳過 ' + c.skip));
+      res.appendChild(renderTable(jobs.map(function (j) {
+        return {
+          rowClass: VERDICT_CLASS[j.verdict] === 'bad' ? 'skip' : '',
+          cls: VERDICT_CLASS[j.verdict],
+          cells: [j.v.classroom, rocDate(j.slot.date), hm(j.slot.stime) + '～' + hm(j.slot.etime), j.note]
+        };
+      }), ['場地', '日期', '時間', '檢核結果']));
+    }).finally(function () { setBusy(false); });
+  };
+
+  /* ---------- 送出 ---------- */
+  function insertOne(v, slot, participant) {
+    return apiInsert({
+      lsnsubid: v.id,
+      scadat_date: slot.date,
+      scadat_date_end: slot.date,
+      stime: slot.stime,
+      etime: slot.etime,
+      title: $('.vb-title').value.trim(),
+      memo: $('.vb-memo').value,
+      participant: participant
+    }).then(function (d) {
+      if (d && d.value > 0) return { ok: true };
+      return { ok: false, msg: (d && d.extra && d.extra.error_message) || '預約失敗' };
+    }).catch(function (e) { return { ok: false, msg: e.message, unknown: true }; });
+  }
+  function isLimitError(msg) { return /不可超過|不可以超過|不可早於|期限|不開放/.test(msg || ''); }
+
+  $('.vb-go').onclick = function () {
+    if (!validate(true)) return;
+    if (!state.me) { alert('還沒讀到您的通行人員資料，請稍等一下再按。'); return; }
+    var log = [];
+    var logBox;
+    function L(s) { log.push(s); if (logBox) { logBox.textContent = log.join('\n'); logBox.scrollTop = 1e9; } }
+
+    setBusy(true, '檢核中…');
+    var res = $('.vb-result');
+    res.innerHTML = '';
+    logBox = el('div', { class: 'vb-log' });
+    res.appendChild(logBox);
+
+    var participant = JSON.stringify({ schs: [state.me], stds: [], sols: [] });
+    var results = []; // {v, slot, status: 'ok'|'skip'|'fail', note}
+    var alarms = [];
+
+    // 送出前重新讀一次場地設定：順便確認登入還有效，也讓「原設定」是最新的（避免還原成舊資料）
+    apiListVenues().then(function (list) {
+      var fresh = {};
+      list.forEach(function (v) { fresh[v.id] = v; });
+      state.venues = state.venues.map(function (v) {
+        var f = fresh[v.id];
+        if (!f) return v;
+        return f;
+      });
+      renderVenues();
+    }, function (e) {
+      throw new Error('無法連線到系統（可能登入已逾時，請重新整理頁面再登入）：' + e.message);
+    }).then(function () {
+      return checkAll(function (d, n) { $('.vb-status').textContent = '檢核中… ' + d + '/' + n; });
+    }).then(function (jobs) {
+      var nOk = 0, nUnlock = 0, venuesToUnlock = {};
+      jobs.forEach(function (j) {
+        if (j.verdict === 'ok') nOk++;
+        if (j.verdict === 'unlock') { nUnlock++; venuesToUnlock[j.v.id] = j.v.classroom; }
+      });
+      var skipped = jobs.length - nOk - nUnlock;
+      var names = Object.keys(venuesToUnlock).map(function (k) { return venuesToUnlock[k]; });
+      var vnames = [];
+      jobs.forEach(function (j) { if (vnames.indexOf(j.v.classroom) === -1) vnames.push(j.v.classroom); });
+      var msg = '清單裡的場地：' + vnames.join('、') + '\n\n即將送出 ' + (nOk + nUnlock) + ' 筆預約' + (skipped ? '（另有 ' + skipped + ' 筆會跳過）' : '') + '。';
+      if (names.length) msg += '\n\n以下場地會「暫時開放 → 預約 → 立刻改回」：\n・' + names.join('\n・');
+      msg += '\n\n確定要送出嗎？';
+      if (nOk + nUnlock === 0) {
+        var why = {};
+        jobs.forEach(function (j) { why[j.note] = (why[j.note] || 0) + 1; });
+        alert('沒有可以預約的時段（全部會跳過）。\n\n原因：\n' +
+          Object.keys(why).map(function (k) { return '・' + k + '：' + why[k] + ' 筆'; }).join('\n') +
+          '\n\n詳細請看面板下方表格。');
+      }
+      else if (!confirm(msg)) { L('已取消，沒有送出任何預約。'); jobs = []; }
+
+      jobs.forEach(function (j) {
+        if (j.verdict !== 'ok' && j.verdict !== 'unlock') results.push({ v: j.v, slot: j.slot, status: 'skip', note: '跳過：' + j.note });
+      });
+      var todo = jobs.filter(function (j) { return j.verdict === 'ok' || j.verdict === 'unlock'; });
+
+      // 依場地分組，一個場地一個場地處理（一次只暫開一個）
+      var byVenue = [];
+      todo.forEach(function (j) {
+        var g = null;
+        for (var i = 0; i < byVenue.length; i++) if (byVenue[i].v.id === j.v.id) g = byVenue[i];
+        if (!g) { g = { v: j.v, direct: [], unlock: [] }; byVenue.push(g); }
+        (j.verdict === 'unlock' ? g.unlock : g.direct).push(j.slot);
+      });
+
+      var step = 0, total = todo.length;
+      function progress() { $('.vb-status').textContent = '送出中… ' + step + '/' + total; }
+
+      return byVenue.reduce(function (p, g) {
+        return p.then(function () {
+          // 1) 不需要暫開的先直接送；若伺服器回「超過期限」，改列入暫開
+          return g.direct.reduce(function (pp, slot) {
+            return pp.then(function () {
+              return insertOne(g.v, slot, participant).then(function (r) {
+                if (r.ok) { step++; progress(); results.push({ v: g.v, slot: slot, status: 'ok', note: g.v.mode === '4' || g.v.mode === '2' ? '已送出，待管理人審核' : '預約成功' }); }
+                else if (isLimitError(r.msg) && !hasNoReservePeriods(g.v)) { g.unlock.push(slot); L(g.v.classroom + ' ' + rocDate(slot.date) + '：伺服器回「' + r.msg + '」，改用暫時開放'); }
+                else { step++; progress(); results.push({ v: g.v, slot: slot, status: 'fail', note: (r.unknown ? '狀態不明，請到列表確認：' : '失敗：') + r.msg }); }
+              });
+            });
+          }, Promise.resolve()).then(function () {
+            if (!g.unlock.length) return;
+            // 2) 暫開 → 預約 → 還原
+            var orig = g.v;
+            var t0 = Date.now();
+            L(orig.classroom + '：暫時開放中…');
+            markPending(orig);
+            return apiUpdateVenue(buildVenuePara(orig, unlockOverride(orig))).then(function () {
+              return Promise.all(g.unlock.map(function (slot) {
+                return insertOne(orig, slot, participant).then(function (r) {
+                  step++; progress();
+                  if (r.ok) results.push({ v: orig, slot: slot, status: 'ok', note: orig.mode === '4' ? '已送出，待管理人審核（曾暫時開放）' : '預約成功（曾暫時開放）' });
+                  else results.push({ v: orig, slot: slot, status: 'fail', note: (r.unknown ? '狀態不明，請到列表確認：' : '失敗：') + r.msg });
+                });
+              }));
+            }, function (e) {
+              g.unlock.forEach(function (slot) { step++; results.push({ v: orig, slot: slot, status: 'fail', note: '暫時開放失敗，未預約：' + (e && e.message || e) }); });
+            }).then(function () {
+              // 不論成功失敗都一定還原
+              var tClosed = null;
+              return restoreVenue(orig, function () { if (!tClosed) tClosed = Date.now(); }).then(function () {
+                L(orig.classroom + '：已改回原設定並確認（開放約 ' + (((tClosed || Date.now()) - t0) / 1000).toFixed(1) + ' 秒）');
+              }, function (e) {
+                alarms.push(orig);
+                L('‼️ ' + orig.classroom + '：還原失敗！' + (e && e.message || e));
+              });
+            });
+          });
+        });
+      }, Promise.resolve());
+    }).then(function () {
+      showResults(results, alarms, log);
+    }).catch(function (e) {
+      L('發生錯誤：' + (e && e.message || e));
+      showResults(results, alarms, log);
+    }).finally(function () {
+      setBusy(false);
+      showPendingAlarm();
+    });
+  };
+
+  function showResults(results, alarms, log) {
+    var res = $('.vb-result');
+    res.innerHTML = '';
+    var nOk = 0, nSkip = 0, nFail = 0;
+    results.forEach(function (r) { if (r.status === 'ok') nOk++; else if (r.status === 'skip') nSkip++; else nFail++; });
+    var bg = nFail ? '#fdecea' : (nSkip ? '#fff8e1' : '#e8f8ef');
+    res.appendChild(el('div', { class: 'vb-sum', style: 'background:' + bg },
+      '完成：成功 ' + nOk + ' 筆' + (nSkip ? '、跳過 ' + nSkip + ' 筆' : '') + (nFail ? '、失敗 ' + nFail + ' 筆' : '') +
+      (nSkip || nFail ? '（黃底／紅底的列請留意）' : '')));
+    if (alarms.length) {
+      res.appendChild(el('div', { class: 'vb-sum', style: 'background:#c0392b;color:#fff' },
+        '注意：' + alarms.map(function (v) { return v.classroom; }).join('、') + ' 的設定沒有成功改回！請按上方紅色區塊的「立即還原」。'));
+    }
+    var order = { fail: 0, skip: 1, ok: 2 };
+    results.sort(function (a, b) { return order[a.status] - order[b.status] || (a.slot.date + a.slot.stime).localeCompare(b.slot.date + b.slot.stime); });
+    res.appendChild(renderTable(results.map(function (r) {
+      return {
+        rowClass: r.status === 'fail' ? 'fail' : (r.status === 'skip' ? 'skip' : ''),
+        cls: r.status === 'ok' ? 'ok' : (r.status === 'skip' ? 'warn' : 'bad'),
+        cells: [r.v.classroom, rocDate(r.slot.date), hm(r.slot.stime) + '～' + hm(r.slot.etime), r.note]
+      };
+    }), ['場地', '日期', '時間', '結果']));
+    if (log.length) {
+      var lb = el('div', { class: 'vb-log' }, log.join('\n'));
+      res.appendChild(lb);
+    }
+    res.appendChild(el('div', { style: 'font-size:12px;color:#666;margin-top:6px' },
+      '系統畫面上的預約列表不會自動更新，請重新整理頁面或切換一下日期就會看到。'));
+  }
+
+  /* ---------- 未還原的警告 ---------- */
+  function showPendingAlarm() {
+    var box = $('.vb-alarm-box');
+    box.innerHTML = '';
+    var pending = loadPending();
+    var ids = Object.keys(pending);
+    if (!ids.length) return;
+    var a = el('div', { class: 'vb-alarm' });
+    a.appendChild(el('div', { style: 'font-weight:bold;font-size:15px' }, '⚠️ 有場地的設定還沒改回原狀'));
+    ids.forEach(function (id) {
+      var v = pending[id];
+      a.appendChild(el('div', null, '・' + v.classroom + '：原本是「' + (v.mode_txt || ('模式' + v.mode)) + '」，預約期限 ' +
+        ((v.term || '0') === '0' ? '不限制' : (v.term === '-1' ? '指定期間' : v.term + ' 週內'))));
+    });
+    var btn = el('button', { class: 'vb-btn' }, '立即還原');
+    btn.onclick = function () {
+      btn.disabled = true; btn.textContent = '還原中…';
+      ids.reduce(function (p, id) {
+        return p.then(function () { return restoreVenue(pending[id]); });
+      }, Promise.resolve()).then(function () {
+        alert('已全部改回原設定，並確認無誤。');
+        loadVenues();
+      }, function (e) {
+        alert('還原失敗：' + (e && e.message || e) + '\n\n請到「場地設定管理 → 修改」手動改回上面列出的設定。');
+      }).finally(showPendingAlarm);
+    };
+    a.appendChild(btn);
+    box.appendChild(a);
+  }
+
+  /* ---------- 啟動 ---------- */
+  showPendingAlarm();
+  loadVenues();
+  getMyParticipant().then(function (me) {
+    state.me = me;
+    $('.vb-me').textContent = me.name + '（您本人）';
+  }).catch(function (e) {
+    $('.vb-me').textContent = '讀取失敗：' + e.message;
+  });
+})();
+
+} },
+{ id: "pex-root", name: "陳情案件批次匯出", icon: "📮", hint: "先打開陳情案件管理", panel: "pex-root", run: function () {
+(function () {
+  'use strict';
+  var VER = '1.6';
+  var ID = 'pex-root';
+  var old = document.getElementById(ID);
+  // 同一版：叫回原本的面板；不同版（剛換新書籤）：拿掉舊面板，重建新版
+  if (old && old.getAttribute('data-ver') === VER) { old.style.display = ''; return; }
+  if (old) old.remove();
+
+  if (!/esa\.ntpc\.edu\.tw$/.test(location.host) && !window.__PEX_MOCK__) {
+    alert('請先登入新北校務系統，打開「陳情案件管理」後再從「⚡ 強化包」開這個功能。');
+    return;
+  }
+
+  /* ---------- 系統介面 ---------- */
+  var API = '/web-petition/res/oauth_data';
+  var STATUS = { 0: '案件暫存', 2: '退回承辦業務科', 3: '教育局派案', 4: '學校承辦處室受理中', 6: '學校已回覆', 7: '局端退回學校承辦科室受理中', 8: '教育局結案', 9: '封存' };
+
+  function token() {
+    var t = null;
+    try { t = sessionStorage.getItem('KEY_AUTHENTICATION_CODE_ACCESSTOKEN'); } catch (e) {}
+    if (!t) {
+      var fs = document.querySelectorAll('iframe');
+      for (var i = 0; i < fs.length && !t; i++) {
+        try { t = fs[i].contentWindow.sessionStorage.getItem('KEY_AUTHENTICATION_CODE_ACCESSTOKEN'); } catch (e) {}
+      }
+    }
+    return t;
+  }
+  function op(obj) { return '_b_' + encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(obj))))); }
+  function headers() {
+    // 防火牆要求 GET 也要帶 Content-Type: application/json，少了會被擋（Request Rejected）
+    return { Authorization: 'Bearer ' + token(), 'Content-Type': 'application/json', Accept: 'application/json, text/plain, */*' };
+  }
+  function getJSON(path) {
+    return fetch(path, { headers: headers(), credentials: 'include' }).then(function (r) {
+      return r.text().then(function (t) {
+        var j;
+        try { j = JSON.parse(t); } catch (e) {
+          if (/Request Rejected/.test(t)) throw new Error('被系統防火牆擋下，請稍候再試');
+          throw new Error('系統回應不是資料（可能登入逾時，請重新整理頁面再從「⚡ 強化包」開一次）');
+        }
+        if (r.status === 401 || r.status === 403 || (j && j.status === 'fail')) {
+          throw new Error((j && j.message) || '沒有權限，可能登入逾時，請重新整理頁面');
+        }
+        return j;
+      });
+    });
+  }
+  function apiList(sdate, edate) {
+    return getJSON(API + '/pt_case/getptcase?operator=' + op({ ptLib: '', sdate: sdate, edate: edate, tab: 'all' }) + '&page_start=0&page_end=4999');
+  }
+  function apiCase(uuid) {
+    return getJSON(API + '/pt_case/getptcase?operator=' + op({ uuid: uuid })).then(function (a) { return a[0] || {}; });
+  }
+  function apiReply(uuid) {
+    return getJSON(API + '/pt_reply/getptreply?operator=' + op({ case_uuid: uuid })).then(function (a) { return a || []; });
+  }
+  // 附件：先拿下載憑證，再取檔（系統「案件附件」點下載也是這樣）
+  function apiAttach(fileUuid) {
+    return getJSON(API + '/pt_attach/down_load/token/' + encodeURIComponent(fileUuid)).then(function (a) {
+      if (!a || !a[0] || !a[0].token) throw new Error('拿不到下載憑證');
+      return fetch('/web-root/open/file/d/' + a[0].token, { credentials: 'include' });
+    }).then(function (r) {
+      if (!r.ok) throw new Error('下載失敗（' + r.status + '）');
+      var ct = r.headers.get('content-type') || '';
+      if (/text\/html/.test(ct)) throw new Error('系統回傳的不是檔案');
+      return r.arrayBuffer();
+    }).then(function (b) { return new Uint8Array(b); });
+  }
+  function apiPdf(c) {
+    return getJSON(API + '/export/pdf/case?operator=' + op({ case_uuid: c.uuid, sign_info: '' })).then(function (a) {
+      if (!a || !a[0] || !a[0].token) throw new Error('系統沒有產生 PDF');
+      return fetch('/web-root/open/file/d/' + a[0].token, { credentials: 'include' });
+    }).then(function (r) {
+      if (!r.ok) throw new Error('PDF 下載失敗（' + r.status + '）');
+      return r.arrayBuffer();
+    }).then(function (buf) {
+      var head = new Uint8Array(buf.slice(0, 5));
+      if (String.fromCharCode.apply(null, head) !== '%PDF-') throw new Error('拿到的不是 PDF');
+      return new Uint8Array(buf);
+    });
+  }
+
+  /* ---------- 小工具 ---------- */
+  function $(s, r) { return (r || root).querySelector(s); }
+  function el(tag, attrs, kids) {
+    var e = document.createElement(tag);
+    if (attrs) for (var k in attrs) {
+      if (k === 'text') e.textContent = attrs[k];
+      else if (k === 'html') e.innerHTML = attrs[k];
+      else if (k.slice(0, 2) === 'on') e.addEventListener(k.slice(2), attrs[k]);
+      else e.setAttribute(k, attrs[k]);
+    }
+    (kids || []).forEach(function (c) { if (c != null) e.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return e;
+  }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function ymd(s) { s = String(s || ''); return s.length >= 8 ? s.slice(0, 4) + '/' + s.slice(4, 6) + '/' + s.slice(6, 8) : ''; }
+  function ymdhm(s) { s = String(s || ''); return s.length >= 12 ? ymd(s) + ' ' + s.slice(8, 10) + ':' + s.slice(10, 12) : ymd(s); }
+  function today(off) { var d = new Date(); d.setDate(d.getDate() + (off || 0)); return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
+  function stamp() { return today().replace(/-/g, ''); }
+  function safeFile(s) {
+    s = String(s || '附件').replace(/[\\\/:*?"<>|\r\n\t]/g, '_').replace(/\s+/g, ' ').trim();
+    var dot = s.lastIndexOf('.'), ext = dot > 0 && s.length - dot <= 6 ? s.slice(dot) : '', stem = ext ? s.slice(0, dot) : s;
+    return stem.slice(0, 50) + ext;
+  }
+  function parseFiles(v) { try { var a = typeof v === 'string' ? JSON.parse(v || '[]') : v; return Array.isArray(a) ? a.filter(function (f) { return f && f.file_uuid; }) : []; } catch (e) { return []; } }
+  function safeName(s) { return String(s || '').replace(/[\\\/:*?"<>|\r\n\t]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 60); }
+  function caseNo(c) { return String(c.case_no || '').trim(); }
+  function created(c) { return ymd(c.submit_time || c.con_time); }
+  function statusStr(c) { return STATUS[c.status] || ('狀態' + c.status); }
+  function download(blob, name) {
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 60000);
+  }
+  // 系統存的 HTML 內文：只留排版，拿掉腳本與事件
+  function cleanHTML(h) {
+    var d = new DOMParser().parseFromString('<div>' + (h || '') + '</div>', 'text/html');
+    d.querySelectorAll('script,style,iframe,object,embed,link,meta,form').forEach(function (n) { n.remove(); });
+    d.querySelectorAll('*').forEach(function (n) {
+      [].slice.call(n.attributes).forEach(function (a) {
+        if (/^on/i.test(a.name) || /^\s*javascript:/i.test(a.value)) n.removeAttribute(a.name);
+      });
+    });
+    return d.body.firstChild.innerHTML;
+  }
+  // HTML 內文轉純文字，保留分段與編號（給 Excel／表格用）
+  // 陳情內容摘要（100 字內）：去掉公文套語與項次，保留重點，句子盡量在標點處收尾
+  var SUM_MAX = 100;
+  function summarize(t) {
+    var s = String(t || '').replace(/\s+/g, '');
+    s = s.replace(/^(本案|有關)?陳情(案件)?(重點|內容|要旨|事項|摘要)(如下|略以|說明)?[：:，,]?/, '')
+      .replace(/^(本案|有關)?陳情(案件)?(如下|略以)[：:，,]?/, '').replace(/^有關/, '');
+    // 結尾的「請貴校就陳情人所提事項回應…感謝」等套語
+    s = s.replace(/(請貴校|請學校|請校方)?(就|針對)?(陳情人|本案)?(所提|陳情)?(事項|內容|情事)?(予以|逕予|妥處|查明)?[^。]{0,20}(回應|回復|回覆|說明|妥處)[^。]{0,30}(感謝|謝謝)[。！]?$/, '');
+    s = s.replace(/(感謝|謝謝)(您|貴校)?[。！]?$/, '');
+    // 項次：一、二、（一）(1) 1. ① → 用「；」串起來
+    s = s.replace(/(^|[。；：:])\s*(?:[一二三四五六七八九十]+、|[（(][一二三四五六七八九十\d]+[）)]|\d+[、.．]|[①-⑩])/g, function (m, p) { return p ? (p === '。' ? '；' : p === ':' ? '：' : p) : ''; });
+    s = s.replace(/^[；，、]+/, '').replace(/；{2,}/g, '；');
+    if (s.length <= SUM_MAX) return s;
+    var head = s.slice(0, SUM_MAX - 1);
+    var cut = Math.max(head.lastIndexOf('。'), head.lastIndexOf('；'));
+    if (cut >= 60) return s.slice(0, cut + 1).replace(/；$/, '。');
+    cut = Math.max(head.lastIndexOf('，'), head.lastIndexOf('、'));
+    if (cut >= 70) return s.slice(0, cut) + '…';
+    return head + '…';
+  }
+  function htmlToText(h) {
+    if (!h) return '';
+    var d = new DOMParser().parseFromString('<div>' + h + '</div>', 'text/html');
+    d.querySelectorAll('br').forEach(function (b) { b.replaceWith('\n'); });
+    d.querySelectorAll('ol').forEach(function (ol) {
+      var n = parseInt(ol.getAttribute('start') || '1', 10);
+      [].forEach.call(ol.children, function (li) { if (li.tagName === 'LI') li.insertBefore(d.createTextNode((n++) + '. '), li.firstChild); });
+    });
+    d.querySelectorAll('ul > li').forEach(function (li) { li.insertBefore(d.createTextNode('・'), li.firstChild); });
+    d.querySelectorAll('p,li,div,h1,h2,h3,h4,tr').forEach(function (b) { b.appendChild(d.createTextNode('\n')); });
+    return d.body.textContent.replace(/ /g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+  function pool(items, n, fn, onEach) {
+    var i = 0, done = 0, out = new Array(items.length);
+    return new Promise(function (res) {
+      if (!items.length) return res(out);
+      function next() {
+        if (i >= items.length) return;
+        var k = i++;
+        Promise.resolve().then(function () { return fn(items[k], k); })
+          .then(function (v) { out[k] = { ok: true, v: v }; }, function (e) { out[k] = { ok: false, e: e }; })
+          .then(function () { done++; onEach && onEach(done, items.length); if (done === items.length) res(out); else next(); });
+      }
+      for (var j = 0; j < n; j++) next();
+    });
+  }
+
+  /* ---------- ZIP（不壓縮，中文檔名） ---------- */
+  var CRC = (function () { var t = [], c; for (var n = 0; n < 256; n++) { c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  function crc32(u8) { var c = 0xFFFFFFFF; for (var i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+  function makeZip(files) {
+    var enc = new TextEncoder(), parts = [], central = [], offset = 0;
+    var d = new Date(), dt = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xFFFF,
+      dd = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xFFFF;
+    files.forEach(function (f) {
+      var name = enc.encode(f.name), data = f.data, crc = crc32(data);
+      var h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
+      h.setUint16(10, dt, true); h.setUint16(12, dd, true); h.setUint32(14, crc, true);
+      h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, name.length, true); h.setUint16(28, 0, true);
+      parts.push(new Uint8Array(h.buffer), name, data);
+      var c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
+      c.setUint16(10, 0, true); c.setUint16(12, dt, true); c.setUint16(14, dd, true); c.setUint32(16, crc, true);
+      c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, name.length, true);
+      c.setUint32(42, offset, true);
+      central.push(new Uint8Array(c.buffer), name);
+      offset += 30 + name.length + data.length;
+    });
+    var csize = central.reduce(function (s, a) { return s + a.length; }, 0);
+    var e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+    e.setUint32(12, csize, true); e.setUint32(16, offset, true);
+    return new Blob(parts.concat(central, [new Uint8Array(e.buffer)]), { type: 'application/zip' });
+  }
+
+  /* ---------- 介面 ---------- */
+  var CSS = [
+    '#pex-root{position:fixed;inset:0;z-index:2147483000;background:rgba(20,30,40,.55);font:14px/1.5 "PingFang TC","Microsoft JhengHei",sans-serif;color:#222}',
+    '#pex-root *{box-sizing:border-box}',
+    '#pex-box{position:absolute;inset:16px;background:#fff;border-radius:10px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 10px 40px rgba(0,0,0,.35)}',
+    '#pex-head{background:#1f2d3a;color:#fff;padding:10px 16px;display:flex;align-items:center;gap:12px}',
+    '#pex-head b{font-size:17px}#pex-head .ver{opacity:.6;font-size:12px}',
+    '#pex-head .x{margin-left:auto;background:#c0392b;color:#fff;border:0;border-radius:6px;padding:4px 12px;cursor:pointer;font-size:14px}',
+    '#pex-filter,#pex-act{padding:10px 16px;display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;border-bottom:1px solid #e3e6ea}',
+    '#pex-act{background:#f4f8fb}',
+    '#pex-root input,#pex-root select{font:inherit;padding:4px 6px;border:1px solid #bbb;border-radius:5px}',
+    '#pex-root button.b{font:inherit;border:0;border-radius:6px;padding:6px 12px;cursor:pointer;background:#2b7bb9;color:#fff}',
+    '#pex-root button.b.g{background:#1e8449}#pex-root button.b.o{background:#b9770e}#pex-root button.b.l{background:#e7ebef;color:#222}',
+    '#pex-root button.b:disabled{opacity:.45;cursor:default}',
+    '#pex-sel{font-weight:bold;color:#2b7bb9;min-width:80px}',
+    '#pex-cols{display:none;padding:8px 16px;background:#fffbea;border-bottom:1px solid #f0e2a8;gap:4px 16px;flex-wrap:wrap}',
+    '#pex-cols label{white-space:nowrap;cursor:pointer}',
+    '#pex-msg{padding:6px 16px;min-height:30px;font-size:13px;color:#555;border-bottom:1px solid #e3e6ea}',
+    '#pex-msg .err{color:#c0392b}',
+    '#pex-main{flex:1;display:flex;min-height:0}',
+    '#pex-wrap{flex:1 1 55%;overflow:auto;min-width:0}',
+    '#pex-prev{flex:0 0 45%;overflow:auto;border-left:3px solid #d6dde4;padding:0 18px 24px;background:#fcfcfd;outline:none}',
+    '#pex-prev .pvhead{position:sticky;top:0;background:#fcfcfd;padding:12px 0 8px;border-bottom:1px solid #e3e6ea;margin-bottom:8px;z-index:1}',
+    '#pex-prev .pvt{font-size:17px;font-weight:bold;margin-bottom:6px}',
+    '#pex-prev .pvbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap}',
+    '#pex-prev .hint{color:#888;font-size:12px}',
+    '#pex-prev .err{color:#c0392b}',
+    '#pex-prev table.pvmeta{border-collapse:collapse;font-size:13px;margin-bottom:6px}',
+    '#pex-prev table.pvmeta th{text-align:left;color:#666;font-weight:normal;padding:2px 12px 2px 0;white-space:nowrap;vertical-align:top}',
+    '#pex-prev table.pvmeta td{padding:2px 0}',
+    '#pex-prev h4{margin:14px 0 6px;padding-left:8px;border-left:4px solid #2b7bb9;font-size:14px}',
+    '#pex-prev .doc{font-size:14px;line-height:1.75}#pex-prev .doc p{margin:0 0 6px}#pex-prev .doc ol,#pex-prev .doc ul{margin:0 0 6px;padding-left:22px}#pex-prev .doc img{max-width:100%}',
+    '#pex-tbl td.cb{text-align:center;width:40px}',
+    '#pex-tbl td.dt{white-space:nowrap}',
+    '#pex-tbl .nm{font-weight:bold}',
+    '#pex-root button.b.p{background:#7d3c98}',
+    '#pex-tbl .ai{display:inline-block;background:#7d3c98;color:#fff;border-radius:3px;font-size:10px;padding:0 4px;margin-right:4px;vertical-align:1px}',
+    '#pex-prev .aibox{background:#f6effa;border:1px solid #e2cfee;border-radius:8px;padding:8px 10px;margin:8px 0}',
+    '#pex-prev .aibox textarea{width:100%;min-height:64px;font:inherit;font-size:14px;line-height:1.6;border:1px solid #d5c3e3;border-radius:6px;padding:6px;resize:vertical;background:#fff}',
+    '#pex-prev .aibox .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:4px}',
+    '#pex-msg button{margin-left:8px}',
+    '#pex-tbl .snip{color:#888;font-size:12px;line-height:1.4;margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}',
+    '#pex-tbl tr.act td{box-shadow:inset 0 2px 0 #2b7bb9,inset 0 -2px 0 #2b7bb9}#pex-tbl tr.act td:first-child{box-shadow:inset 4px 0 0 #2b7bb9,inset 0 2px 0 #2b7bb9,inset 0 -2px 0 #2b7bb9}',
+    '@media (max-width:900px){#pex-main{flex-direction:column}#pex-prev{flex-basis:45%;border-left:0;border-top:3px solid #d6dde4}}',
+    '#pex-tbl{border-collapse:collapse;width:100%}',
+    '#pex-tbl th{position:sticky;top:0;background:#2c3e50;color:#fff;font-weight:normal;padding:7px 8px;text-align:left;white-space:nowrap;cursor:pointer}',
+    '#pex-tbl td{padding:6px 8px;border-bottom:1px solid #eceff2;vertical-align:top}',
+    '#pex-tbl tr.on td{background:#e8f3fc}',
+    '#pex-tbl tbody tr{cursor:pointer}#pex-tbl tbody tr:hover td{background:#f5f9fc}',
+    '#pex-tbl td.no{white-space:nowrap;font-family:Menlo,Consolas,monospace;font-size:13px}',
+    '#pex-tbl .late{color:#c0392b;font-size:12px}',
+    '#pex-root input[type=checkbox]{width:17px;height:17px;vertical-align:middle;cursor:pointer}'
+  ].join('\n');
+
+  var COLS = [
+    { k: 'no', t: '案件編號', on: 1, f: caseNo },
+    { k: 'date', t: '建立日期', on: 1, f: created },
+    { k: 'name', t: '案件主旨', on: 1, f: function (c) { return c.case_name || ''; } },
+    { k: 'sum', t: '陳情內容摘要', on: 1, ai: 1, f: function (c) { var a = aiText(c); return a != null ? a : (c._sumRule ? summarize(c.context || c._ctx || '') : ''); } },
+    { k: 'lib', t: '案件類別', f: function (c) { return c.pt_lib_str || ''; } },
+    { k: 'dept', t: '承辦科室', f: function (c) { return c.submit_dept || c.ledit_dept || ''; } },
+    { k: 'tea', t: '承辦人', f: function (c) { return c.submit_tea || c.ledit_tea || ''; } },
+    { k: 'pos', t: '負責職稱', f: function (c) { return c.sch_pos || ''; } },
+    { k: 'due', t: '截止時間', f: function (c) { return ymdhm(c.edate) + (c.is_expired === '1' ? '（已超時）' : ''); } },
+    { k: 'rtime', t: '學校回覆時間', f: function (c) { return ymdhm(c.sch_reply_time); } },
+    { k: 'st', t: '狀態', f: statusStr },
+    { k: 'ctx', t: '陳情內容', need: 1, f: function (c) { return c._ctx != null ? c._ctx : (c.context || ''); } },
+    { k: 'reply', t: '學校回覆內容', need: 1, f: function (c) { return c._reply || ''; } }
   ];
 
-  function loggedIn() { try { return !!sessionStorage.getItem('KEY_AUTHENTICATION_CODE_ACCESSTOKEN'); } catch (e) { return false; } }
+  var all = [], view = [], sel = {}, sortKey = 'date', sortDesc = true, busy = false;
 
-  var css = document.createElement('style');
+  var style = el('style', { text: CSS });
+  var root = el('div', { id: ID });
+  root.setAttribute('data-ver', VER);
+  root.appendChild(style);
+  var box = el('div', { id: 'pex-box' });
+  root.appendChild(box);
+  document.body.appendChild(root);
+
+  box.appendChild(el('div', { id: 'pex-head' }, [
+    el('b', { text: '陳情案件批次匯出' }), el('span', { 'class': 'ver', text: 'v' + VER + '　只讀取、不修改任何案件' }),
+    el('button', { 'class': 'x', text: '關閉', onclick: function () { root.style.display = 'none'; } })
+  ]));
+
+  var fS = el('input', { type: 'date', value: '2020-01-01' });
+  var fE = el('input', { type: 'date', value: today(1) });
+  var fLib = el('select'), fSt = el('select'), fKw = el('input', { type: 'search', placeholder: '編號／主旨／內容關鍵字', style: 'width:220px' });
+  box.appendChild(el('div', { id: 'pex-filter' }, [
+    el('label', null, ['建立日期 ', fS, ' ～ ', fE]),
+    el('button', { 'class': 'b l', text: '重新讀取', onclick: load }),
+    el('label', null, ['類別 ', fLib]),
+    el('label', null, ['狀態 ', fSt]),
+    fKw
+  ]));
+  [fLib, fSt].forEach(function (s) { s.addEventListener('change', render); });
+  fKw.addEventListener('input', render);
+
+  var selInfo = el('span', { id: 'pex-sel', text: '已選 0 件' });
+  var bXls = el('button', { 'class': 'b g', text: '匯出清單 Excel', onclick: function () { exportList('csv'); } });
+  var bCopy = el('button', { 'class': 'b g', text: '複製清單表格', title: '貼到 Word／試算表會是表格', onclick: function () { exportList('copy'); } });
+  var bTxt = el('button', { 'class': 'b g', text: '複製文字清單', title: '案件編號：…（日期）／案件主旨：… 的格式', onclick: function () { exportList('text'); } });
+  var bCol = el('button', { 'class': 'b l', text: '清單欄位 ▾', onclick: function () { cols.style.display = cols.style.display === 'flex' ? 'none' : 'flex'; } });
+  var bPdf = el('button', { 'class': 'b', text: '下載系統 PDF（ZIP）', onclick: exportPdfZip });
+  var fAtt = el('input', { type: 'checkbox' }); fAtt.checked = true;
+  var bPrint = el('button', { 'class': 'b o', text: '彙整成一份（可列印／存 PDF）', onclick: exportCombined });
+  var bAI = el('button', { 'class': 'b p', text: 'AI 摘要（本機）', title: '用這台電腦上的 AI 幫勾選的案件寫 100 字內摘要，資料不會上傳', onclick: function () { genAI(selected(), false).catch(function (e) { say(e.message, true); }); } });
+  box.appendChild(el('div', { id: 'pex-act' }, [
+    selInfo,
+    el('button', { 'class': 'b l', text: '全選目前列出', onclick: function () { view.forEach(function (c) { sel[c.uuid] = 1; }); render(); } }),
+    el('button', { 'class': 'b l', text: '全部取消', onclick: function () { sel = {}; render(); } }),
+    el('span', { style: 'color:#aaa', text: '｜' }), bAI, bCol, bXls, bCopy, bTxt,
+    el('span', { style: 'color:#aaa', text: '｜' }), bPdf, el('label', { title: '陳情附件與學校回覆附件，每件放一個資料夾' }, [fAtt, ' 連同附件']), bPrint
+  ]));
+
+  var cols = el('div', { id: 'pex-cols' }, [el('b', { text: '清單要包含的欄位：' })]);
+  COLS.forEach(function (c) {
+    var cb = el('input', { type: 'checkbox' });
+    cb.checked = !!c.on;
+    cb.addEventListener('change', function () { c.on = cb.checked ? 1 : 0; });
+    cols.appendChild(el('label', null, [cb, ' ' + c.t + (c.need ? '（需逐件讀取）' : '')]));
+  });
+  box.appendChild(cols);
+
+  var msg = el('div', { id: 'pex-msg' });
+  box.appendChild(msg);
+  function say(t, err) { msg.innerHTML = err ? '<span class="err">' + esc(t) + '</span>' : esc(t); }
+
+  var tbl = el('table', { id: 'pex-tbl' });
+  var pv = el('div', { id: 'pex-prev' }, [el('p', { 'class': 'hint', text: '點左邊任一列，這裡會顯示案件內容與學校回覆。' })]);
+  box.appendChild(el('div', { id: 'pex-main' }, [el('div', { id: 'pex-wrap' }, [tbl]), pv]));
+  root.tabIndex = -1;
+  root.focus();
+
+  var HEAD = [['', ''], ['no', '案件編號'], ['date', '建立日期'], ['name', '主旨（下方灰字為內容摘要）'], ['lib', '案件類別'], ['st', '狀態']];
+  function sortVal(c, k) {
+    if (k === 'date') return String(c.submit_time || c.con_time || '');
+    if (k === 'due') return String(c.edate || '');
+    if (k === 'rtime') return String(c.sch_reply_time || '');
+    var col = COLS.filter(function (x) { return x.k === k; })[0];
+    return col ? col.f(c) : '';
+  }
+
+  function fillSelect(s, values, label) {
+    var cur = s.value;
+    s.innerHTML = '';
+    s.appendChild(el('option', { value: '', text: label }));
+    values.forEach(function (v) { s.appendChild(el('option', { value: v, text: v })); });
+    if (values.indexOf(cur) >= 0) s.value = cur;
+  }
+
+  function render() {
+    var lib = fLib.value, st = fSt.value, kw = fKw.value.trim().toLowerCase();
+    view = all.filter(function (c) {
+      if (lib && c.pt_lib_str !== lib) return false;
+      if (st === '__todo' && (c.status === '6' || c.status === '8' || c.status === '9')) return false;
+      if (st === '__late' && c.is_expired !== '1') return false;
+      if (st && st.slice(0, 2) !== '__' && statusStr(c) !== st) return false;
+      if (kw && (caseNo(c) + ' ' + c.case_name + ' ' + (c.context || '')).toLowerCase().indexOf(kw) < 0) return false;
+      return true;
+    });
+    view.sort(function (a, b) {
+      var x = sortVal(a, sortKey), y = sortVal(b, sortKey);
+      return (x < y ? -1 : x > y ? 1 : 0) * (sortDesc ? -1 : 1);
+    });
+    tbl.innerHTML = '';
+    var allCb = el('input', { type: 'checkbox', title: '全選／取消目前列出' });
+    allCb.checked = view.length > 0 && view.every(function (c) { return sel[c.uuid]; });
+    allCb.addEventListener('click', function (e) {
+      e.stopPropagation();
+      view.forEach(function (c) { if (allCb.checked) sel[c.uuid] = 1; else delete sel[c.uuid]; });
+      render();
+    });
+    var hr = el('tr');
+    HEAD.forEach(function (h) {
+      var th = el('th', null, h[0] ? [h[1] + (sortKey === h[0] ? (sortDesc ? ' ▼' : ' ▲') : '')] : [allCb]);
+      if (h[0]) th.addEventListener('click', function () { if (sortKey === h[0]) sortDesc = !sortDesc; else { sortKey = h[0]; sortDesc = h[0] === 'date' || h[0] === 'due' || h[0] === 'rtime'; } render(); });
+      hr.appendChild(th);
+    });
+    tbl.appendChild(el('thead', null, [hr]));
+    var tb = el('tbody');
+    rowOf = {};
+    view.forEach(function (c) {
+      var cb = el('input', { type: 'checkbox' });
+      cb.checked = !!sel[c.uuid];
+      var cbTd = el('td', { 'class': 'cb', title: '勾選／取消' }, [cb]);
+      var snipBox = el('div', { 'class': 'snip' });
+      paintSnip(snipBox, c);
+      var tr = el('tr', null, [
+        cbTd,
+        el('td', { 'class': 'no', text: caseNo(c) }),
+        el('td', { 'class': 'dt', text: created(c) }),
+        el('td', null, [el('div', { 'class': 'nm', text: c.case_name || '' }), snipBox]),
+        el('td', { text: c.pt_lib_str || '' }),
+        el('td', { 'class': 'dt' }, [statusStr(c), c.is_expired === '1' ? el('div', { 'class': 'late', text: '（已超時）' }) : null])
+      ]);
+      tr._c = c; tr._cb = cb; tr._snip = snipBox;
+      rowOf[c.uuid] = tr;
+      paintRow(c);
+      // 勾選框那一格：勾選；其他地方：預覽
+      cbTd.addEventListener('click', function (e) { e.stopPropagation(); toggle(c); });
+      tr.addEventListener('click', function () { preview(c); });
+      tb.appendChild(tr);
+    });
+    tbl.appendChild(tb);
+    updateSel();
+    if (active && !rowOf[active.uuid]) active = null;
+    if (!active && view.length) preview(view[0]); else if (active) paintRow(active);
+  }
+  var rowOf = {}, active = null;
+  function paintRow(c) {
+    var tr = rowOf[c.uuid];
+    if (!tr) return;
+    tr.className = (sel[c.uuid] ? 'on' : '') + (active === c ? ' act' : '');
+    tr._cb.checked = !!sel[c.uuid];
+  }
+  function toggle(c) {
+    if (sel[c.uuid]) delete sel[c.uuid]; else sel[c.uuid] = 1;
+    paintRow(c);
+    updateSel();
+    var allCb = tbl.querySelector('thead input');
+    if (allCb) allCb.checked = view.length > 0 && view.every(function (x) { return sel[x.uuid]; });
+    if (active === c) paintPrevBtn();
+  }
+
+  /* ---------- 預覽 ---------- */
+  var prevSeq = 0;
+  function preview(c) {
+    var prev = active;
+    active = c;
+    if (prev && prev !== c) paintRow(prev);
+    paintRow(c);
+    var tr = rowOf[c.uuid];
+    if (tr && tr.scrollIntoView) tr.scrollIntoView({ block: 'nearest' });
+    var my = ++prevSeq;
+    pv.innerHTML = '';
+    var selBtn = el('button', { 'class': 'b', id: 'pex-pvsel', onclick: function () { toggle(c); } });
+    pv.appendChild(el('div', { 'class': 'pvhead' }, [
+      el('div', { 'class': 'pvt', text: c.case_name || '' }),
+      el('div', { 'class': 'pvbar' }, [selBtn, el('span', { 'class': 'hint', text: '鍵盤：↑↓ 換一件，空白鍵 勾選' })])
+    ]));
+    paintPrevBtn();
+    var files = [];
+    try { files = (typeof c.case_files === 'string' ? JSON.parse(c.case_files) : c.case_files) || []; } catch (e) {}
+    var meta = [
+      ['案件編號', caseNo(c)], ['建立日期', created(c)], ['案件類別', c.pt_lib_str],
+      ['承辦', (c.submit_dept || '') + '　' + (c.submit_tea || '')],
+      ['截止時間', ymdhm(c.edate) + (c.is_expired === '1' ? '（已超時）' : '')],
+      ['學校回覆', ymdhm(c.sch_reply_time) || '—'], ['狀態', statusStr(c)]
+    ];
+    if (files.length) meta.push(['附件', files.map(function (f) { return f.file_name; }).join('、')]);
+    pv.appendChild(el('table', { 'class': 'pvmeta' }, meta.map(function (m) { return el('tr', null, [el('th', { text: m[0] }), el('td', { text: m[1] || '' })]); })));
+    pv.appendChild(aiBox(c));
+    var body = el('div', { 'class': 'pvbody' }, [el('p', { 'class': 'hint', text: '讀取內容中…' })]);
+    pv.appendChild(body);
+    pv.scrollTop = 0;
+    loadDetail(c).then(function () {
+      if (my !== prevSeq) return; // 已經換看別件了
+      var full = c._full || {}, reps = c._replies || [];
+      body.innerHTML = '<h4>案件內容</h4><div class="doc">' + (full.detail ? cleanHTML(full.detail) : esc(full.context || c.context || '')) + '</div>' +
+        '<h4>學校回覆</h4>' + (reps.length ? reps.map(function (x) {
+          return '<div class="hint">回覆人：' + esc(x.reply_name) + '　' + esc(ymdhm(x.reply_time)) + '</div><div class="doc">' +
+            (x.detail ? cleanHTML(x.detail) : esc(x.reply_context)) + '</div>';
+        }).join('<hr>') : '<p class="hint">（尚無學校回覆）</p>');
+    }).catch(function (err) {
+      if (my !== prevSeq) return;
+      body.innerHTML = '<p class="err">讀取失敗：' + esc(err.message) + '</p><h4>清單裡的摘要</h4><div class="doc">' + esc(c.context || '') + '</div>';
+    });
+  }
+  function paintPrevBtn() {
+    var b = document.getElementById('pex-pvsel');
+    if (!b || !active) return;
+    var on = !!sel[active.uuid];
+    b.textContent = on ? '✓ 已勾選（按此取消）' : '勾選這件';
+    b.className = 'b' + (on ? ' g' : '');
+  }
+  function loadDetail(c) {
+    if (c._full) return Promise.resolve();
+    if (!c._loading) {
+      c._loading = Promise.all([apiCase(c.uuid), apiReply(c.uuid)]).then(function (a) { setDetail(c, a); })
+        .catch(function (e) { c._loading = null; throw e; });
+    }
+    return c._loading;
+  }
+  function setDetail(c, a) {
+    c._full = a[0]; c._replies = a[1];
+    c._ctx = a[0].detail ? htmlToText(a[0].detail) : (a[0].context || c.context || '');
+    c._reply = a[1].map(function (x) { return x.detail ? htmlToText(x.detail) : (x.reply_context || ''); }).join('\n\n');
+  }
+  root.addEventListener('keydown', function (e) {
+    var t = e.target.tagName;
+    if (t === 'INPUT' && e.target.type !== 'checkbox' || t === 'SELECT' || t === 'TEXTAREA' || !view.length) return;
+    var i = active ? view.indexOf(active) : -1;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      i = Math.max(0, Math.min(view.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)));
+      preview(view[i]);
+    } else if (e.key === ' ' && active) {
+      e.preventDefault();
+      toggle(active);
+    }
+  });
+
+  function selected() {
+    // 依目前畫面排序輸出；被篩選掉但仍勾選的放在最後
+    var shown = view.filter(function (c) { return sel[c.uuid]; });
+    var rest = all.filter(function (c) { return sel[c.uuid] && shown.indexOf(c) < 0; });
+    return shown.concat(rest);
+  }
+  function updateSel() {
+    var n = selected().length;
+    selInfo.textContent = '已選 ' + n + ' 件';
+    [bXls, bCopy, bTxt, bPdf, bPrint, bAI].forEach(function (b) { b.disabled = busy || !n; });
+  }
+
+  function load() {
+    var s = fS.value.replace(/-/g, ''), e = fE.value.replace(/-/g, '');
+    if (!token()) { say('找不到登入資訊：請先在校務系統打開「陳情案件管理」，再從「⚡ 強化包」開一次。', true); return; }
+    say('讀取案件清單中…');
+    apiList(s, e).then(function (list) {
+      var seen = {};
+      all = (list || []).filter(function (c) { if (!c.uuid || seen[c.uuid] || c.is_deleted === '1') return false; seen[c.uuid] = 1; return true; });
+      fillSelect(fLib, uniq(all.map(function (c) { return c.pt_lib_str; })), '全部類別');
+      var sts = uniq(all.map(statusStr));
+      fillSelect(fSt, sts, '全部狀態');
+      fSt.insertBefore(el('option', { value: '__late', text: '只看已超時' }), fSt.options[1]);
+      fSt.insertBefore(el('option', { value: '__todo', text: '只看待辦理' }), fSt.options[1]);
+      render();
+      say('共 ' + all.length + ' 件（' + ymd(s) + ' ～ ' + ymd(e) + '）。點一列看右邊預覽，點最左邊方框勾選（或用 ↑↓ 換件、空白鍵勾選）；點欄位標題可排序。');
+    }).catch(function (err) { say('讀取失敗：' + err.message, true); });
+  }
+  function uniq(a) { var o = {}, r = []; a.forEach(function (x) { if (x && !o[x]) { o[x] = 1; r.push(x); } }); return r; }
+
+  function setBusy(b) { busy = b; updateSel(); }
+
+  /* ---------- 匯出清單 ---------- */
+  function exportList(kind, opts) {
+    opts = opts || {};
+    var list = selected();
+    if (!list.length) return;
+    if (kind === 'text') {
+      var txt = list.map(function (c) {
+        return '案件編號：' + caseNo(c) + ' (' + created(c) + ')\n案件主旨：' + (c.case_name || '');
+      }).join('\n\n');
+      copyText(txt, null).then(function () { say('已複製 ' + list.length + ' 件的文字清單，可直接貼上。'); });
+      return;
+    }
+    var cs = COLS.filter(function (c) { return c.on; });
+    if (!cs.length) { say('請至少勾選一個清單欄位（按「清單欄位 ▾」）。', true); return; }
+    var needMore = cs.some(function (c) { return c.need; });
+    var needAI = cs.some(function (c) { return c.ai; }) ? list.filter(function (c) { return aiText(c) == null && !c._sumRule; }) : [];
+    if (needAI.length && !opts.skipAI) {
+      // 有案件還沒有 AI 摘要：先產生（小幫手視窗要在點擊當下開）
+      genAI(needAI, false).then(function () { exportList(kind, { skipAI: 1 }); }, function (err) {
+        askFallback(err.message, needAI, function () { exportList(kind, { skipAI: 1 }); });
+      });
+      return;
+    }
+    var prep = needMore ? fetchDetails(list) : Promise.resolve();
+    setBusy(true);
+    prep.then(function () {
+      var rows = list.map(function (c) { return cs.map(function (col) { return col.f(c); }); });
+      var head = cs.map(function (c) { return c.t; });
+      var sumCol = cs.filter(function (c) { return c.ai; })[0];
+      var blank = sumCol ? list.filter(function (c) { return !sumCol.f(c); }).length : 0;
+      var note = blank ? '（其中 ' + blank + ' 件沒有摘要，欄位留白）' : '';
+      if (kind === 'csv') {
+        var q = function (v) { v = String(v == null ? '' : v); return /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+        var csv = '﻿' + [head].concat(rows).map(function (r) { return r.map(q).join(','); }).join('\r\n');
+        download(new Blob([csv], { type: 'text/csv;charset=utf-8' }), '陳情案件清單_' + stamp() + '_' + list.length + '件.csv');
+        say('已下載 ' + list.length + ' 件的清單（.csv，用 Excel 開啟即可）' + note + '。');
+      } else {
+        var html = '<table border="1" style="border-collapse:collapse;font-family:標楷體,DFKai-SB,serif"><tr>' +
+          head.map(function (h) { return '<th style="background:#ddd;padding:4px">' + esc(h) + '</th>'; }).join('') + '</tr>' +
+          rows.map(function (r) { return '<tr>' + r.map(function (v) { return '<td style="padding:4px;vertical-align:top">' + esc(v).replace(/\n/g, '<br>') + '</td>'; }).join('') + '</tr>'; }).join('') + '</table>';
+        var tsv = [head].concat(rows).map(function (r) { return r.map(function (v) { return String(v).replace(/[\t\r\n]+/g, ' '); }).join('\t'); }).join('\n');
+        return copyText(tsv, html).then(function () { say('已複製 ' + list.length + ' 件的表格，貼到 Word 或試算表就是表格' + note + '。'); }, function () {
+          // 等 AI 太久，瀏覽器不再當作是你按的 → 請再按一次
+          msg.innerHTML = '';
+          msg.appendChild(document.createTextNode('表格已整理好（' + list.length + ' 件）。'));
+          msg.appendChild(el('button', { 'class': 'b g', text: '按這裡複製', onclick: function () { copyText(tsv, html).then(function () { say('已複製 ' + list.length + ' 件的表格，貼到 Word 或試算表就是表格。'); }, function (e) { say('複製失敗：' + e.message, true); }); } }));
+        });
+      }
+    }).catch(function (err) { say('匯出失敗：' + err.message, true); }).then(function () { setBusy(false); });
+  }
+  // 逐件讀「完整內文」與「學校回覆」，讀過的記住不重讀
+  /* ---------- 本機 AI 摘要（透過「本機 AI 小幫手」127.0.0.1:8795 → Ollama，資料不出這台電腦） ---------- */
+  var AI = { origin: 'http://127.0.0.1:8795', win: null, seq: 0, wait: {} };
+  var AIKEY = 'pex-ai-v1', aiStore = {};
+  try { aiStore = JSON.parse(localStorage.getItem(AIKEY) || '{}') || {}; } catch (e) { aiStore = {}; }
+  function aiSave() { try { localStorage.setItem(AIKEY, JSON.stringify(aiStore)); } catch (e) {} }
+  function srcKey(c) { var t = String(c.context || ''); return t.length + ':' + t.slice(0, 30); }
+  function aiText(c) { var a = aiStore[c.uuid]; return a && a.src === srcKey(c) ? a.s : null; }
+  window.addEventListener('message', function (e) {
+    if (e.origin !== AI.origin || !e.data || !e.data.__ocr) return;
+    var d = e.data, w = AI.wait[d.id];
+    if (!w) return;
+    if (d.type === 'progress') return;
+    delete AI.wait[d.id];
+    if (d.type === 'error') w.rej(new Error(d.message)); else w.res(d);
+  });
+  function aiSend(m, ms) {
+    var id = ++AI.seq; m.__ocr = 1; m.id = id;
+    return new Promise(function (res, rej) {
+      var t = setTimeout(function () { delete AI.wait[id]; rej(new Error('timeout')); }, ms || 120000);
+      AI.wait[id] = { res: function (d) { clearTimeout(t); res(d); }, rej: function (e) { clearTimeout(t); rej(e); } };
+      try { AI.win.postMessage(m, AI.origin); } catch (err) { clearTimeout(t); delete AI.wait[id]; rej(err); }
+    });
+  }
+  // 必須在按鈕點擊當下呼叫（開小視窗）
+  function aiConnect() {
+    if (!AI.win || AI.win.closed) {
+      AI.win = window.open(AI.origin + '/', 'caseOcrHelper', 'width=480,height=300');
+      if (!AI.win) return Promise.reject(new Error('瀏覽器擋住了 AI 小幫手視窗：請在網址列右邊允許這個網站開啟彈出式視窗，再按一次。'));
+      try { window.focus(); } catch (e) {}
+    }
+    var tries = 0;
+    var ping = function () {
+      return aiSend({ type: 'ping', want: 'text' }, 1000).catch(function () {
+        if (++tries > 12) throw new Error('連不上「本機 AI 小幫手」。AI 摘要只能在裝了小幫手和 Ollama 的那台 Mac 上使用（請確認選單列有 Ollama 圖示）。');
+        return new Promise(function (r) { setTimeout(r, 500); }).then(ping);
+      });
+    };
+    return ping().then(function (d) {
+      if (!d.model) throw new Error(d.error ? d.error + '，請從「應用程式」打開 Ollama。' : '本機沒有 AI 模型（qwen3-vl）。');
+      return d;
+    });
+  }
+  function genAI(list, force) {
+    var todo = list.filter(function (c) { return force || aiText(c) == null; });
+    if (!todo.length) { say('勾選的案件都已經有 AI 摘要了。（要重寫某件，請在右邊預覽按「重新產生」）'); return Promise.resolve(); }
+    var conn = aiConnect();
+    setBusy(true);
+    var done = 0, fail = [];
+    return conn.then(function () { return fetchDetails(todo).catch(function () {}); }).then(function () {
+      return todo.reduce(function (p, c) {
+        return p.then(function () {
+          say('AI 摘要中 ' + (done + 1) + '／' + todo.length + '：' + caseNo(c) + '（本機處理，每件約 2～6 秒）…');
+          var text = c._ctx || c.context || '';
+          if (!text.trim()) { fail.push(caseNo(c) + '（沒有內容）'); done++; return; }
+          return aiSend({ type: 'summary', text: text, max: SUM_MAX, name: caseNo(c) }, 180000).then(function (d) {
+            var t = String(d.text || '').replace(/\s+/g, '').trim();
+            if (t.length > SUM_MAX) t = summarizeCut(t);
+            aiStore[c.uuid] = { s: t, src: srcKey(c), m: d.model, at: Date.now() };
+            aiSave(); done++;
+            refreshAI(c);
+          }, function (e) { fail.push(caseNo(c) + '（' + e.message + '）'); done++; });
+        });
+      }, Promise.resolve());
+    }).then(function () {
+      setBusy(false);
+      if (fail.length === todo.length) throw new Error('AI 摘要全部失敗：' + fail.join('、'));
+      say('AI 摘要完成 ' + (todo.length - fail.length) + ' 件' + (fail.length ? '，失敗 ' + fail.length + ' 件：' + fail.join('、') : '') +
+        '。AI 可能寫錯，請在右邊預覽對照原文，可直接修改。');
+    }, function (e) { setBusy(false); throw e; });
+  }
+  function askFallback(reason, list, go) {
+    msg.innerHTML = '';
+    msg.appendChild(el('span', { 'class': 'err', text: reason + '　有 ' + list.length + ' 件沒有 AI 摘要：' }));
+    msg.appendChild(el('button', { 'class': 'b l', text: '這幾件摘要欄留白，繼續匯出', onclick: function () { go(); } }));
+    msg.appendChild(el('button', { 'class': 'b l', text: '改用簡易摘要（截取原文）', onclick: function () { list.forEach(function (c) { c._sumRule = 1; }); go(); } }));
+  }
+  function paintSnip(box, c) {
+    var a = aiText(c);
+    box.innerHTML = '';
+    if (a != null) { box.appendChild(el('span', { 'class': 'ai', text: 'AI' })); box.appendChild(document.createTextNode(a)); }
+    else box.textContent = summarize(c.context || '');
+  }
+  function refreshAI(c) {
+    var tr = rowOf[c.uuid];
+    if (tr) paintSnip(tr._snip, c);
+    if (active === c) { var old = pv.querySelector('.aibox'); if (old) old.replaceWith(aiBox(c)); }
+  }
+  function aiBox(c) {
+    var a = aiStore[c.uuid] && aiText(c) != null ? aiStore[c.uuid] : null;
+    var box = el('div', { 'class': 'aibox' }, [el('b', { text: 'AI 摘要' }), el('span', { 'class': 'hint', text: a ? '　' + (a.edited ? '已手動修改' : '本機 ' + (a.m || 'AI') + ' 產生') + '，匯出清單時使用' : '　尚未產生' })]);
+    if (a) {
+      var ta = el('textarea');
+      ta.value = a.s;
+      ta.addEventListener('input', function () { a.s = ta.value.replace(/\s+/g, ' ').trim(); a.edited = 1; aiSave(); var tr = rowOf[c.uuid]; if (tr) paintSnip(tr._snip, c); cnt.textContent = a.s.length + ' 字'; });
+      ta.addEventListener('keydown', function (e) { e.stopPropagation(); });
+      var cnt = el('span', { 'class': 'hint', text: a.s.length + ' 字' });
+      box.appendChild(ta);
+      box.appendChild(el('div', { 'class': 'row' }, [cnt, el('button', { 'class': 'b l', text: '重新產生', onclick: function () { genAI([c], true).catch(function (e) { say(e.message, true); }); } }),
+        el('span', { 'class': 'hint', text: 'AI 可能寫錯，請對照下方原文。' })]));
+    } else {
+      box.appendChild(el('div', { 'class': 'row' }, [el('button', { 'class': 'b p', text: '產生這件的 AI 摘要', onclick: function () { genAI([c], true).catch(function (e) { say(e.message, true); }); } })]));
+    }
+    return box;
+  }
+  function summarizeCut(t) {
+    var head = t.slice(0, SUM_MAX - 1), cut = Math.max(head.lastIndexOf('。'), head.lastIndexOf('；'));
+    if (cut >= 60) return t.slice(0, cut + 1);
+    cut = Math.max(head.lastIndexOf('，'), head.lastIndexOf('、'));
+    return (cut >= 70 ? t.slice(0, cut) : head) + '…';
+  }
+
+  function fetchDetails(list) {
+    var todo = list.filter(function (c) { return !c._full; });
+    return pool(todo, 3, loadDetail, function (d, n) { say('讀取案件內容與學校回覆 ' + d + '／' + n + '…'); }).then(function (res) {
+      var bad = res.filter(function (r) { return !r.ok; });
+      if (bad.length && bad.length === res.length) throw bad[0].e;
+    });
+  }
+  function copyText(text, html) {
+    if (html && window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
+      return navigator.clipboard.write([new ClipboardItem({
+        'text/plain': new Blob([text], { type: 'text/plain' }),
+        'text/html': new Blob([html], { type: 'text/html' })
+      })]).catch(function () { return fallbackCopy(text, html); });
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text).catch(function () { return fallbackCopy(text, html); });
+    return fallbackCopy(text, html);
+  }
+  function fallbackCopy(text, html) {
+    return new Promise(function (res, rej) {
+      var h = function (e) { e.preventDefault(); e.clipboardData.setData('text/plain', text); if (html) e.clipboardData.setData('text/html', html); };
+      document.addEventListener('copy', h);
+      var ok = document.execCommand('copy');
+      document.removeEventListener('copy', h);
+      ok ? res() : rej(new Error('瀏覽器不允許複製'));
+    });
+  }
+
+  /* ---------- 批次下載 PDF ---------- */
+  function exportPdfZip() {
+    var list = selected();
+    if (!list.length) return;
+    var withAtt = fAtt.checked;
+    setBusy(true);
+    var used = {}, nAtt = 0, attFail = [];
+    function uniqName(n) { var b = n, k = 2, dot = n.lastIndexOf('.'); while (used[n]) n = dot > 0 ? b.slice(0, dot) + '_' + (k++) + b.slice(dot) : b + '_' + (k++); used[n] = 1; return n; }
+    pool(list, 2, function (c) {
+      var pdf = apiPdf(c).catch(function () { return apiPdf(c); }); // 失敗自動再試一次
+      if (!withAtt) return pdf.then(function (d) { return { pdf: d, atts: [] }; });
+      return pdf.then(function (d) {
+        // 附件清單：陳情附件在案件資料裡，學校回覆附件在回覆資料裡
+        return loadDetail(c).catch(function () {}).then(function () {
+          var atts = parseFiles(c.case_files).map(function (f) { return { f: f, kind: '陳情附件' }; });
+          (c._replies || []).forEach(function (r) { parseFiles(r.reply_files).forEach(function (f) { atts.push({ f: f, kind: '回覆附件' }); }); });
+          return atts.reduce(function (p, a) {
+            return p.then(function (got) {
+              return apiAttach(a.f.file_uuid).catch(function () { return apiAttach(a.f.file_uuid); }).then(function (data) {
+                got.push({ kind: a.kind, name: a.f.file_name, data: data }); return got;
+              }, function (e) { attFail.push(caseNo(c) + ' ' + a.f.file_name + '（' + e.message + '）'); return got; });
+            });
+          }, Promise.resolve([])).then(function (got) { return { pdf: d, atts: got }; });
+        });
+      });
+    }, function (d, n) { say('下載 ' + d + '／' + n + ' 件' + (withAtt ? '（PDF＋附件）' : ' PDF') + '…（每件約 1～3 秒，附件多會久一點）'); }).then(function (res) {
+      var files = [], fail = [], okN = 0;
+      res.forEach(function (r, i) {
+        var c = list[i];
+        if (!r.ok) { fail.push(caseNo(c) + '（' + r.e.message + '）'); return; }
+        okN++;
+        var base = safeName(caseNo(c) + '_' + (c.case_name || ''));
+        // 不分資料夾，用檔名辨識：主檔＝案件編號_主旨.pdf；附件＝主檔名-陳情附件／-回覆附件.副檔名（多個就加 1、2…）
+        var main = uniqName(base + '.pdf');
+        files.push({ name: main, data: r.v.pdf });
+        var stem = main.slice(0, -4), atts = r.v.atts;
+        // 陳情附件、回覆附件分開標示、各自編號（只有一個就不加數字）
+        ['陳情附件', '回覆附件'].forEach(function (kind) {
+          var group = atts.filter(function (a) { return a.kind === kind; });
+          group.forEach(function (a, k) {
+            var m = /\.([A-Za-z0-9]{1,5})$/.exec(a.name || ''), ext = m ? '.' + m[1].toLowerCase() : '';
+            files.push({ name: uniqName(stem + '-' + kind + (group.length > 1 ? (k + 1) : '') + ext), data: a.data });
+            nAtt++;
+          });
+        });
+      });
+      if (!okN) { say('全部失敗：' + fail.join('、'), true); return; }
+      var zip = makeZip(files), zname = '陳情案件PDF_' + stamp() + '_' + okN + '件.zip';
+      download(zip, zname);
+      msg.innerHTML = '';
+      msg.appendChild(document.createTextNode('已打包 ' + okN + ' 件 PDF' + (withAtt ? '＋附件 ' + nAtt + ' 個（檔名後面標「-陳情附件」「-回覆附件」）' : '') +
+        '，共 ' + (zip.size / 1048576).toFixed(1) + ' MB（' + zname + '）。沒看到下載的話按這裡：'));
+      msg.appendChild(el('button', { 'class': 'b l', text: '再下載一次', onclick: function () { download(zip, zname); } }));
+      if (fail.length) msg.appendChild(el('div', { 'class': 'err', text: '以下 ' + fail.length + ' 件失敗：' + fail.join('、') }));
+      if (attFail.length) msg.appendChild(el('div', { 'class': 'err', text: '以下 ' + attFail.length + ' 個附件下載失敗（其餘已打包）：' + attFail.join('、') }));
+    }).catch(function (err) { say('下載失敗：' + err.message, true); }).then(function () { setBusy(false); });
+  }
+
+  /* ---------- 彙整成一份 ---------- */
+  function exportCombined() {
+    var list = selected();
+    if (!list.length) return;
+    var win = window.open('', '_blank'); // 一定要在點擊當下開，否則會被擋彈出視窗
+    if (!win) { say('瀏覽器擋了新視窗：請允許此網站的彈出式視窗後再按一次。', true); return; }
+    win.document.write('<meta charset="utf-8"><title>彙整中…</title><p style="font:16px sans-serif;padding:30px">讀取 ' + list.length + ' 件案件內容中，請稍候…</p>');
+    setBusy(true);
+    fetchDetails(list).catch(function () {}).then(function () {
+      var html = buildReport(list);
+      win.document.open(); win.document.write(html); win.document.close();
+      var fail = list.filter(function (c) { return !c._full; }).length;
+      say('彙整完成，已在新分頁開啟（' + list.length + ' 件' + (fail ? '，其中 ' + fail + ' 件讀取失敗' : '') + '）。在新分頁按「列印／存成 PDF」。');
+    }).catch(function (err) { say('彙整失敗：' + err.message, true); }).then(function () { setBusy(false); });
+  }
+
+  function buildReport(list) {
+    var title = '陳情案件彙整（' + list.length + ' 件）';
+    var css = [
+      'body{font-family:"標楷體","DFKai-SB","BiauKai","PingFang TC","Microsoft JhengHei",serif;color:#000;margin:0;background:#f2f2f2}',
+      '.bar{position:sticky;top:0;background:#1f2d3a;color:#fff;padding:10px 20px;font:14px sans-serif;display:flex;gap:16px;align-items:center;z-index:5}',
+      '.bar button{font:inherit;padding:6px 14px;border:0;border-radius:6px;background:#2b7bb9;color:#fff;cursor:pointer}',
+      '.page{background:#fff;width:210mm;margin:12px auto;padding:16mm 16mm;box-shadow:0 1px 4px rgba(0,0,0,.2)}',
+      'h1{font-size:20pt;text-align:center;margin:0 0 4mm}.sub{text-align:center;font-size:11pt;color:#444;margin-bottom:6mm}',
+      'table{border-collapse:collapse;width:100%;font-size:11.5pt}',
+      'td,th{border:1px solid #555;padding:4px 6px;vertical-align:top}th{background:#eee;font-weight:bold}',
+      '.meta th{width:24mm;text-align:left;white-space:nowrap}',
+      'h2{font-size:15pt;margin:0 0 3mm;border-bottom:2px solid #000;padding-bottom:2mm}',
+      'h3{font-size:12.5pt;margin:5mm 0 2mm;padding-left:2mm;border-left:4px solid #555}',
+      '.body{font-size:12pt;line-height:1.7}.body p{margin:0 0 2mm}',
+      '.body img{max-width:100%}',
+      '.case + .case{margin-top:0}',
+      '.err{color:#c0392b}',
+      '@media print{body{background:#fff}.bar{display:none}.page{box-shadow:none;margin:0;width:auto;padding:0}' +
+      '.case{page-break-before:always}.flow .case{page-break-before:auto;margin-top:10mm}@page{size:A4;margin:15mm}}'
+    ].join('\n');
+    var idx = '<table><tr><th style="width:8mm">#</th><th>案件編號</th><th>建立日期</th><th>案件主旨</th><th>案件類別</th><th>狀態</th></tr>' +
+      list.map(function (c, i) {
+        return '<tr><td>' + (i + 1) + '</td><td>' + esc(caseNo(c)) + '</td><td>' + esc(created(c)) + '</td><td>' + esc(c.case_name) + '</td><td>' + esc(c.pt_lib_str) + '</td><td>' + esc(statusStr(c)) + '</td></tr>';
+      }).join('') + '</table>';
+    var cases = list.map(function (c, i) {
+      var ok = !!c._full, full = c._full || {}, replies = c._replies || [];
+      var files = [];
+      try { files = (typeof full.case_files === 'string' ? JSON.parse(full.case_files) : full.case_files) || []; } catch (e) {}
+      var meta = [
+        ['案件編號', caseNo(c)], ['建立日期', created(c)], ['案件主旨', c.case_name], ['案件類別', c.pt_lib_str],
+        ['承辦科室', (c.submit_dept || '') + '　' + (c.submit_tea || '')], ['截止時間', ymdhm(c.edate) + (c.is_expired === '1' ? '（已超時）' : '')],
+        ['狀態', statusStr(c)]
+      ];
+      var body = ok ? (full.detail ? cleanHTML(full.detail) : esc(full.context || c.context || '').replace(/\n/g, '<br>')) : '<p class="err">（讀取失敗，以下為清單裡的摘要）</p>' + esc(c.context || '');
+      var rep = replies.length ? replies.map(function (x) {
+        return '<p style="font-size:11pt;color:#333">回覆人：' + esc(x.reply_name) + '　回覆時間：' + esc(ymdhm(x.reply_time)) + '</p>' +
+          '<div class="body">' + (x.detail ? cleanHTML(x.detail) : esc(x.reply_context).replace(/\n/g, '<br>')) + '</div>';
+      }).join('<hr>') : '<p style="color:#666">（尚無學校回覆）</p>';
+      return '<div class="page case"><h2>' + (i + 1) + '. ' + esc(c.case_name) + '</h2>' +
+        '<table class="meta">' + meta.map(function (m) { return '<tr><th>' + m[0] + '</th><td>' + esc(m[1]) + '</td></tr>'; }).join('') +
+        (files.length ? '<tr><th>案件附件</th><td>' + files.map(function (f) { return esc(f.file_name); }).join('、') + '</td></tr>' : '') + '</table>' +
+        '<h3>案件內容</h3><div class="body">' + body + '</div>' +
+        '<h3>學校回覆</h3>' + rep + '</div>';
+    }).join('');
+    return '<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + esc(title) + '</title><style>' + css + '</style></head><body>' +
+      '<div class="bar"><b>' + esc(title) + '</b><label><input type="checkbox" id="flow"> 案件之間不換頁（較省紙）</label>' +
+      '<button onclick="window.print()">列印／存成 PDF</button><span style="opacity:.7">存 PDF：列印視窗的「目的地」選「另存為 PDF」</span></div>' +
+      '<div id="all"><div class="page"><h1>陳情案件彙整</h1><div class="sub">共 ' + list.length + ' 件　製表日期：' + today().replace(/-/g, '/') + '</div>' + idx + '</div>' + cases + '</div>' +
+      '<script>document.getElementById("flow").onchange=function(){document.getElementById("all").className=this.checked?"flow":""}<\/script>' +
+      '</body></html>';
+  }
+
+  load();
+})();
+
+} },
+{ id: "__clubDumpPanel", name: "選社結果匯出", icon: "🎯", hint: "先進入線上選社 → 學生選社結果", panel: "__clubDumpPanel", run: function () {
+(function () {
+  'use strict';
+  if (window.__clubDumpRunning) { alert('已經在執行中了，請看畫面上的面板。'); return; }
+  window.__clubDumpRunning = true;
+
+  var HEADERS = ['社團', '狀態', '選社順序', '班級', '座號', '姓名', '選社時間'];
+  // ALLOW_WRITE=false 時（發給同仁的版本）不會有「寫入試算表」按鈕
+  var ALLOW_WRITE = false;
+  // 寫入用的 Apps Script 網址（校內限定，會用你的學校帳號身分執行）
+  var GAS_URL = '';
+  var rows = [];       // 全部學生資料
+  var clubStats = [];  // 每個社團抓到幾筆
+  var stopped = false;
+
+  /* ---------- 小工具 ---------- */
+  function txt(el) {
+    if (!el) return '';
+    return (el.textContent || '').replace(/ /g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  // 抓一頁回來，自動判斷是 UTF-8 還是 Big5（這個系統兩種都有）
+  // 判斷順序：HTTP 標頭 → 網頁裡的 meta → 都沒有就先試 UTF-8，出現亂碼符號再改用 Big5
+  function fetchDoc(url) {
+    var ct = '';
+    return fetch(url, { credentials: 'same-origin' }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      ct = res.headers.get('content-type') || '';
+      return res.arrayBuffer();
+    }).then(function (buf) {
+      function norm(c) {
+        c = (c || '').toLowerCase();
+        if (c === 'big5-hkscs' || c === 'cp950' || c === 'ms950' || c === 'big-5') c = 'big5';
+        return c;
+      }
+      function dec(cs) {
+        try { return new TextDecoder(cs).decode(buf); }
+        catch (e) { return new TextDecoder('utf-8').decode(buf); }
+      }
+      var charset = '';
+      var m = ct.match(/charset\s*=\s*["']?\s*([\w-]+)/i);
+      if (m) charset = norm(m[1]);
+      if (!charset) {
+        var head = new TextDecoder('windows-1252').decode(buf.slice(0, 4096));
+        var m2 = head.match(/charset\s*=\s*["']?\s*([\w-]+)/i);
+        if (m2) charset = norm(m2[1]);
+      }
+      var text;
+      if (charset) {
+        text = dec(charset);
+      } else {
+        text = dec('utf-8');
+        // 沒有任何宣告時的保險：UTF-8 解出一堆「�」就代表其實是 Big5
+        if ((text.match(/\uFFFD/g) || []).length > 3) text = dec('big5');
+      }
+      return new DOMParser().parseFromString(text, 'text/html');
+    });
+  }
+
+  /* ---------- 從社團清單頁找出所有社團 ---------- */
+  // 清單列長這樣：<tr onclick="location.href='viewonline1-detail.jsp?clbopnid=721&mod=1'">
+  function parseClubList(doc) {
+    var out = [];
+    var trs = doc.querySelectorAll('tr[onclick]');
+    for (var i = 0; i < trs.length; i++) {
+      var oc = trs[i].getAttribute('onclick') || '';
+      var m = oc.match(/viewonline1-detail\.jsp\?clbopnid=(\d+)/);
+      if (!m) continue;
+      var cells = trs[i].cells;
+      if (cells.length < 3) continue;
+      // 社團名稱那格裡面還有灰色的指導老師，要先拿掉
+      var c = cells[1].cloneNode(true);
+      var grey = c.querySelector('font[color]');
+      if (grey) grey.parentNode.removeChild(grey);
+      var name = txt(c);
+      if (!name) name = '(未命名 ' + m[1] + ')';
+      out.push({ id: m[1], name: name, quota: txt(cells[2]), no: txt(cells[0]) });
+    }
+    return out;
+  }
+
+  /* ---------- 從社團明細頁抓出學生 ---------- */
+  function parseDetail(doc, clubName) {
+    var trs = doc.querySelectorAll('tr');
+    var headerRow = null, idx = null;
+
+    // 先找標題列（含「選社時間」那一列），再依標題文字對出欄位位置，
+    // 這樣萬一某些社團欄位數不同也不會抓錯欄。
+    for (var i = 0; i < trs.length && !headerRow; i++) {
+      var cs = trs[i].cells;
+      if (!cs || cs.length < 5) continue;
+      var texts = [];
+      for (var j = 0; j < cs.length; j++) texts.push(txt(cs[j]));
+      if (texts.indexOf('選社時間') < 0 || texts.indexOf('座號') < 0) continue;
+      headerRow = trs[i];
+      idx = {};
+      for (var k = 0; k < texts.length; k++) {
+        if (texts[k]) idx[texts[k]] = k;
+      }
+    }
+    if (!headerRow) return null; // 沒有名單表格
+
+    var want = ['狀態', '選社順序', '班級', '座號', '姓名', '選社時間'];
+    var n = headerRow.cells.length;
+    var out = [];
+    for (var r = 0; r < trs.length; r++) {
+      var row = trs[r];
+      if (row === headerRow) continue;
+      if (!row.cells || row.cells.length !== n) continue;
+      var first = txt(row.cells[0]);
+      if (!/^\d+$/.test(first)) continue;   // 第一欄是序號才算資料列
+      var rec = [clubName];
+      for (var w = 0; w < want.length; w++) {
+        var pos = idx[want[w]];
+        var v = (pos == null || !row.cells[pos]) ? '' : txt(row.cells[pos]);
+        if (v === '------') v = '';         // 指定入社的沒有選社時間
+        rec.push(v);
+      }
+      out.push(rec);
+    }
+    return out;
+  }
+
+  /* ---------- 畫面 ---------- */
+  var panel = document.createElement('div');
+  panel.id = '__clubDumpPanel';
+  panel.style.cssText = 'position:fixed;right:16px;top:16px;width:460px;max-height:88vh;z-index:2147483647;' +
+    'background:#fff;border:2px solid #2b6cb0;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.3);' +
+    'font-family:-apple-system,"PingFang TC",sans-serif;font-size:13px;color:#222;display:flex;flex-direction:column;overflow:hidden';
+  panel.innerHTML =
+    '<div style="background:#2b6cb0;color:#fff;padding:9px 12px;font-weight:bold;display:flex;align-items:center">' +
+      '<span style="flex:1">選社結果匯出</span>' +
+      '<span id="__cdClose" style="cursor:pointer;padding:0 6px;font-size:16px">×</span>' +
+    '</div>' +
+    '<div style="padding:12px;overflow:auto">' +
+      '<div id="__cdStatus" style="font-weight:bold;margin-bottom:6px">準備中…</div>' +
+      '<div style="background:#e2e8f0;border-radius:6px;height:12px;overflow:hidden;margin-bottom:10px">' +
+        '<div id="__cdBar" style="background:#38a169;height:100%;width:0%;transition:width .2s"></div></div>' +
+      '<div id="__cdBtns" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
+        (ALLOW_WRITE ? '<button id="__cdSend" style="padding:7px 14px;cursor:pointer;background:#2b6cb0;color:#fff;border:0;border-radius:5px;font-weight:bold" disabled>寫入 Google 試算表</button>' : '') +
+        '<button id="__cdCopy" style="padding:7px 12px;cursor:pointer" disabled>複製</button>' +
+        '<button id="__cdCsv" style="padding:7px 12px;cursor:pointer" disabled>下載 CSV</button>' +
+        '<button id="__cdStop" style="padding:7px 12px;cursor:pointer">停止</button>' +
+      '</div>' +
+      '<div id="__cdLog" style="font-family:monospace;font-size:11px;white-space:pre-wrap;background:#f7fafc;' +
+        'border:1px solid #e2e8f0;border-radius:6px;padding:8px;max-height:38vh;overflow:auto"></div>' +
+    '</div>';
+  (document.body || document.documentElement).appendChild(panel);
+
+  var $ = function (id) { return document.getElementById(id); };
+  var elStatus = $('__cdStatus'), elBar = $('__cdBar'), elLog = $('__cdLog');
+  function log(s) { elLog.textContent += s + '\n'; elLog.scrollTop = elLog.scrollHeight; }
+  function status(s) { elStatus.textContent = s; }
+
+  $('__cdClose').onclick = function () { stopped = true; window.__clubDumpRunning = false; panel.remove(); };
+  $('__cdStop').onclick = function () { stopped = true; log('※ 已要求停止…'); };
+
+  /* ---------- 輸出 ---------- */
+  function toTSV() {
+    // 座號「08」直接貼進試算表會被當成數字變成 8，前面加一撇讓它保持文字
+    var si = HEADERS.indexOf('座號');
+    var lines = [HEADERS.join('\t')];
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i].slice();
+      if (/^0\d+$/.test(r[si])) r[si] = "'" + r[si];
+      lines.push(r.join('\t'));
+    }
+    return lines.join('\n');
+  }
+  function toCSV() {
+    function q(v) { v = String(v == null ? '' : v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
+    var lines = [HEADERS.map(q).join(',')];
+    for (var i = 0; i < rows.length; i++) lines.push(rows[i].map(q).join(','));
+    return '﻿' + lines.join('\r\n');   // BOM：Excel 開才不會亂碼
+  }
+
+  $('__cdCopy').onclick = function () {
+    var ta = document.createElement('textarea');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+    ta.value = toTSV();
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) {}
+    ta.remove();
+    this.textContent = ok ? '已複製 ✓ 去試算表按 Cmd+V' : '複製失敗，請用下載 CSV';
+  };
+  $('__cdCsv').onclick = function () {
+    var blob = new Blob([toCSV()], { type: 'text/csv;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    var d = new Date();
+    var p = function (x) { return ('0' + x).slice(-2); };
+    a.download = '選社結果_' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + '.csv';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+  };
+
+  // 寫入試算表：用表單送到新分頁。
+  // 這樣請求會帶著你在瀏覽器裡的學校帳號身分，不會被跨網域規則擋掉，
+  // 而且送完會直接在新分頁看到「已寫入幾筆」。
+  if (ALLOW_WRITE) $('__cdSend').onclick = function () {
+    var f = document.createElement('form');
+    f.method = 'POST';
+    f.action = GAS_URL;
+    f.target = '_blank';
+    f.style.display = 'none';
+    var inp = document.createElement('input');   // 用 createElement，不用 innerHTML
+    inp.type = 'hidden';
+    inp.name = 'payload';
+    inp.value = JSON.stringify({ mode: 'replace', headers: HEADERS, rows: rows });
+    f.appendChild(inp);
+    document.body.appendChild(f);
+    f.submit();
+    setTimeout(function () { f.parentNode && f.parentNode.removeChild(f); }, 3000);
+    log('※ 已送出 ' + rows.length + ' 筆到試算表，請看新開的分頁。');
+    this.textContent = '已送出（看新分頁）';
+  };
+
+  /* ---------- 查學生：直接查已抓回來的資料，不用再連線 ---------- */
+
+  // 「二年十八班」→ 218，用來把班級排成正常順序
+  function classKey(name) {
+    var cn = '零一二三四五六七八九';
+    function num(s) {
+      if (!s) return 0;
+      var v;
+      if (s.indexOf('十') >= 0) {
+        var p = s.split('十');
+        v = (p[0] ? cn.indexOf(p[0]) : 1) * 10 + (p[1] ? cn.indexOf(p[1]) : 0);
+      } else {
+        v = cn.indexOf(s);
+      }
+      return v < 0 ? 0 : v;
+    }
+    var m = String(name).match(/^(.+?)年(.+?)班$/);
+    return m ? num(m[1]) * 100 + num(m[2]) : 9999;
+  }
+
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function buildQuery() {
+    var wrap = document.createElement('div');
+    wrap.style.cssText = 'border-top:2px solid #e2e8f0;margin-top:12px;padding-top:10px';
+
+    var title = document.createElement('div');
+    title.textContent = '查學生的選社狀況';
+    title.style.cssText = 'font-weight:bold;margin-bottom:6px';
+
+    // 模糊搜尋：姓名、班級、座號、班級代號都能打，空白分隔可以多條件
+    var box = document.createElement('input');
+    box.type = 'text';
+    box.placeholder = '搜尋：姓名 / 班級 / 座號（例：陳湘、一年五班、105 30）';
+    box.style.cssText = 'width:100%;box-sizing:border-box;padding:6px;font-size:13px;margin-bottom:6px';
+
+    var line = document.createElement('div');
+    line.style.cssText = 'display:flex;gap:6px;margin-bottom:8px';
+    var selC = document.createElement('select');
+    var selS = document.createElement('select');
+    selC.style.cssText = 'width:40%;padding:5px;font-size:13px';
+    selS.style.cssText = 'flex:1;padding:5px;font-size:13px';
+    line.appendChild(selC); line.appendChild(selS);
+
+    var listBox = document.createElement('div');
+    listBox.style.cssText = 'display:none;max-height:150px;overflow:auto;border:1px solid #e2e8f0;' +
+      'border-radius:6px;margin-bottom:8px;font-size:12px';
+
+    var res = document.createElement('div');
+    res.style.cssText = 'font-size:12px;background:#f7fafc;border:1px solid #e2e8f0;border-radius:6px;padding:8px;min-height:40px';
+    res.textContent = '打字搜尋，或用下面的選單選班級。';
+
+    wrap.appendChild(title); wrap.appendChild(box); wrap.appendChild(line);
+    wrap.appendChild(listBox); wrap.appendChild(res);
+    elLog.parentNode.insertBefore(wrap, elLog);
+
+    /* ---- 建學生索引（一個學生一筆，含可搜尋字串）---- */
+    var students = [], byKey = {};
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var key = r[3] + '|' + r[4] + '|' + r[5];
+      if (!byKey[key]) {
+        var code = String(classKey(r[3]));          // 一年五班 → 105、二年十八班 → 218
+        byKey[key] = {
+          cls: r[3], seat: r[4], name: r[5], code: code, n: 0,
+          // 可搜尋字串：班名、座號、姓名、班級代號、代號+座號 都塞進去
+          hay: (r[3] + ' ' + r[4] + ' ' + r[5] + ' ' + code + ' ' + code + r[4]).toLowerCase()
+        };
+        students.push(byKey[key]);
+      }
+      byKey[key].n++;
+    }
+    students.sort(function (a, b) {
+      return classKey(a.cls) - classKey(b.cls) ||
+             (parseInt(a.seat, 10) || 0) - (parseInt(b.seat, 10) || 0);
+    });
+
+    /* ---- 顯示一位學生的志願表 ---- */
+    function renderStudent(st) {
+      var mine = [];
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i][3] === st.cls && rows[i][4] === st.seat && rows[i][5] === st.name) mine.push(rows[i]);
+      }
+      mine.sort(function (a, b) {
+        var oa = a[1] === '指定' ? -1 : (parseInt(a[2], 10) || 999);
+        var ob = b[1] === '指定' ? -1 : (parseInt(b[2], 10) || 999);
+        return oa - ob;
+      });
+      var assigned = 0, wishes = 0;
+      for (var m = 0; m < mine.length; m++) { if (mine[m][1] === '指定') assigned++; else wishes++; }
+
+      var h = '<div style="font-weight:bold;margin-bottom:6px">' +
+              esc(st.cls) + '　' + esc(st.seat) + '　' + esc(st.name) + '</div>';
+      h += '<div style="margin-bottom:6px;color:#4a5568">填了 ' + wishes + ' 個志願' +
+           (assigned ? '，另有 ' + assigned + ' 筆指定入社' : '') + '</div>';
+      h += '<table style="width:100%;border-collapse:collapse;font-size:12px">' +
+           '<tr style="background:#FFEAC4"><th style="border:1px solid #cbd5e0;padding:3px">順序</th>' +
+           '<th style="border:1px solid #cbd5e0;padding:3px">社團</th>' +
+           '<th style="border:1px solid #cbd5e0;padding:3px">選社時間</th></tr>';
+      for (var r2 = 0; r2 < mine.length; r2++) {
+        var isFixed = mine[r2][1] === '指定';
+        h += '<tr' + (isFixed ? ' style="background:#fefcbf"' : '') + '>' +
+             '<td style="border:1px solid #cbd5e0;padding:3px;text-align:center">' +
+               (isFixed ? '指定' : esc(mine[r2][2])) + '</td>' +
+             '<td style="border:1px solid #cbd5e0;padding:3px">' + esc(mine[r2][0]) + '</td>' +
+             '<td style="border:1px solid #cbd5e0;padding:3px;text-align:center">' + esc(mine[r2][6] || '—') + '</td>' +
+             '</tr>';
+      }
+      res.innerHTML = h + '</table>';
+    }
+
+    /* ---- 下拉選單 ---- */
+    function fillStudents(cls) {
+      selS.innerHTML = '';
+      selS.appendChild(new Option('選學生…', ''));
+      if (!cls) { selS.disabled = true; return 0; }
+      var n = 0;
+      for (var i = 0; i < students.length; i++) {
+        if (students[i].cls !== cls) continue;
+        selS.appendChild(new Option(students[i].seat + '　' + students[i].name,
+                                    students[i].cls + '|' + students[i].seat + '|' + students[i].name));
+        n++;
+      }
+      selS.disabled = false;
+      return n;
+    }
+
+    var classes = [], seenC = {};
+    for (var c = 0; c < students.length; c++) {
+      if (!seenC[students[c].cls]) { seenC[students[c].cls] = 1; classes.push(students[c].cls); }
+    }
+    selC.appendChild(new Option('選班級…', ''));
+    for (var k = 0; k < classes.length; k++) selC.appendChild(new Option(classes[k], classes[k]));
+    fillStudents('');
+
+    selC.onchange = function () {
+      var n = fillStudents(selC.value);
+      res.textContent = selC.value ? ('這個班有 ' + n + ' 位學生有選社紀錄，請選學生。') : '請選班級。';
+    };
+    selS.onchange = function () {
+      if (!selS.value) { res.textContent = '請選學生。'; return; }
+      renderStudent(byKey[selS.value]);
+    };
+
+    /* ---- 模糊搜尋 ---- */
+    function pick(st) {
+      listBox.style.display = 'none';
+      box.value = '';
+      selC.value = st.cls; fillStudents(st.cls);
+      selS.value = st.cls + '|' + st.seat + '|' + st.name;
+      renderStudent(st);
+    }
+
+    box.oninput = function () {
+      var q = box.value.trim().toLowerCase();
+      if (!q) { listBox.style.display = 'none'; return; }
+      var terms = q.split(/\s+/);
+      var hit = [];
+      for (var i = 0; i < students.length && hit.length < 60; i++) {
+        var ok = true;
+        for (var t = 0; t < terms.length; t++) {
+          if (students[i].hay.indexOf(terms[t]) < 0) { ok = false; break; }
+        }
+        if (ok) hit.push(students[i]);
+      }
+      listBox.innerHTML = '';
+      listBox.style.display = 'block';
+      if (!hit.length) {
+        var none = document.createElement('div');
+        none.style.cssText = 'padding:8px;color:#718096';
+        none.textContent = '找不到符合的學生（只會找有選社紀錄的人）';
+        listBox.appendChild(none);
+        return;
+      }
+      for (var h2 = 0; h2 < hit.length; h2++) {
+        (function (st) {
+          var row = document.createElement('div');
+          row.style.cssText = 'padding:5px 8px;border-bottom:1px solid #edf2f7;cursor:pointer;display:flex;gap:8px';
+          row.onmouseover = function () { row.style.background = '#ebf8ff'; };
+          row.onmouseout = function () { row.style.background = ''; };
+          row.onclick = function () { pick(st); };
+          var a = document.createElement('span');
+          a.style.cssText = 'flex:1';
+          a.textContent = st.cls + '　' + st.seat + '　' + st.name;
+          var b = document.createElement('span');
+          b.style.cssText = 'color:#718096';
+          b.textContent = st.n + ' 筆';
+          row.appendChild(a); row.appendChild(b);
+          listBox.appendChild(row);
+        })(hit[h2]);
+      }
+      // 只剩一個人就直接顯示，不用再點
+      if (hit.length === 1) renderStudent(hit[0]);
+    };
+  }
+
+  /* ---------- 主流程 ---------- */
+  function findClubBase() {
+    // 先看畫面上哪個 frame 已經開著社團頁，沿用它的網址；找不到就用預設路徑
+    var wins = [];
+    (function walk(w, d) {
+      if (d > 4) return;
+      wins.push(w);
+      var fr;
+      try { fr = w.document.querySelectorAll('iframe,frame'); } catch (e) { return; }
+      for (var i = 0; i < fr.length; i++) {
+        try { if (fr[i].contentWindow) walk(fr[i].contentWindow, d + 1); } catch (e) {}
+      }
+    })(window.top, 0);
+    for (var i = 0; i < wins.length; i++) {
+      var href = '';
+      try { href = wins[i].location.href; } catch (e) { continue; }
+      if (href.indexOf('/jsp/club/') >= 0) return href.replace(/\/[^\/]*$/, '/');
+    }
+    return location.origin + '/jsp/club/';
+  }
+
+  (function run() {
+    var base = findClubBase();
+    log('資料來源：' + base);
+    status('讀取社團清單…');
+
+    fetchDoc(base + 'viewonline1.jsp?clbopnid=0&top=yes').then(function (doc) {
+      var clubs = parseClubList(doc);
+      if (!clubs.length) throw new Error('清單頁沒抓到社團，請先切到「線上選社 → 學生選社結果」再從「⚡ 強化包」開一次');
+      log('共 ' + clubs.length + ' 個社團\n');
+
+      var i = 0;
+      (function step() {
+        if (stopped || i >= clubs.length) return finish(clubs);
+        var club = clubs[i];
+        status('(' + (i + 1) + '/' + clubs.length + ') ' + club.name);
+        elBar.style.width = Math.round(i / clubs.length * 100) + '%';
+
+        fetchDoc(base + 'viewonline1-detail.jsp?clbopnid=' + club.id + '&mod=1').then(function (d2) {
+          var got = parseDetail(d2, club.name);
+          if (got === null) {
+            log('⚠ ' + club.name + '：找不到名單表格');
+            clubStats.push({ name: club.name, n: 0, warn: true });
+          } else {
+            for (var k = 0; k < got.length; k++) rows.push(got[k]);
+            log('✓ ' + club.name + '　' + got.length + ' 人　(系統顯示 ' + club.quota + ')');
+            clubStats.push({ name: club.name, n: got.length, quota: club.quota });
+          }
+        }).catch(function (e) {
+          log('✗ ' + club.name + '：讀取失敗 ' + e.message);
+          clubStats.push({ name: club.name, n: 0, warn: true });
+        }).then(function () {
+          i++;
+          setTimeout(step, 120);   // 稍微間隔，不要打太快
+        });
+      })();
+    }).catch(function (e) {
+      status('失敗');
+      log('✗ ' + e.message);
+      window.__clubDumpRunning = false;
+    });
+  })();
+
+  function finish(clubs) {
+    elBar.style.width = '100%';
+    var warn = clubStats.filter(function (c) { return c.warn; });
+    status((stopped ? '已停止（' : '完成：') + clubs.length + ' 社 / ' + rows.length + ' 筆' + (stopped ? '）' : ''));
+    log('\n===== 統計 =====');
+    log('社團數：' + clubStats.length + '　學生資料：' + rows.length + ' 筆');
+    if (warn.length) log('讀取有問題的社團：' + warn.map(function (c) { return c.name; }).join('、'));
+    log(ALLOW_WRITE ? '現在可以按「寫入 Google 試算表」，或按「複製」自己貼。'
+                    : '現在可以按「複製」，到 Google 試算表按 Cmd+V。');
+    buildQuery();
+    $('__cdCopy').disabled = false;
+    $('__cdCsv').disabled = false;
+    if (ALLOW_WRITE) $('__cdSend').disabled = false;
+    $('__cdStop').disabled = true;
+    window.__clubDumpRunning = false;
+  }
+})();
+
+} }
+  ];
+  var HIDE_KEY = 'esaplus-hidden';
+
+  function loggedIn() { try { return !!sessionStorage.getItem('KEY_AUTHENTICATION_CODE_ACCESSTOKEN'); } catch (e) { return false; } }
+  function hidden() { try { return JSON.parse(localStorage.getItem(HIDE_KEY) || '[]'); } catch (e) { return []; } }
+  function setHidden(a) { try { localStorage.setItem(HIDE_KEY, JSON.stringify(a)); } catch (e) {} }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+  var css = el('style');
   css.textContent = [
     '#esaplus{position:fixed;right:14px;bottom:14px;z-index:2147482000;font:14px/1.4 "PingFang TC","Microsoft JhengHei",sans-serif;display:flex;flex-direction:column;align-items:flex-end;gap:6px}',
-    '#esaplus .ep-menu{display:none;flex-direction:column;gap:6px;align-items:flex-end}',
+    '#esaplus .ep-menu{display:none;flex-direction:column;gap:6px;align-items:flex-end;max-height:80vh;overflow:auto;padding:2px}',
     '#esaplus.open .ep-menu{display:flex}',
     '#esaplus button{border:0;cursor:pointer;font:inherit;border-radius:20px;box-shadow:0 3px 10px rgba(0,0,0,.25)}',
     '#esaplus .ep-main{background:#3b4a7a;color:#fff;padding:8px 14px;opacity:.88}',
     '#esaplus .ep-main:hover,#esaplus.open .ep-main{opacity:1}',
-    '#esaplus .ep-item{background:#fff;color:#1f2328;padding:8px 16px;border:1px solid #c9d1d9;white-space:nowrap}',
+    '#esaplus .ep-item{background:#fff;color:#1f2328;padding:6px 16px;border:1px solid #c9d1d9;white-space:nowrap;text-align:right;border-radius:14px}',
+    '#esaplus .ep-item small{display:block;color:#6e7781;font-size:12px}',
     '#esaplus .ep-item:hover{background:#eef3ff}',
-    '#esaplus .ep-ver{font-size:12px;color:#57606a;background:rgba(255,255,255,.9);padding:2px 8px;border-radius:10px}'
+    '#esaplus .ep-foot{display:flex;gap:8px;align-items:center;font-size:12px;color:#57606a;background:rgba(255,255,255,.95);padding:3px 10px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,.15)}',
+    '#esaplus .ep-foot a{color:#0969da;cursor:pointer;text-decoration:underline}',
+    '#esaplus .ep-set{background:#fff;border:1px solid #c9d1d9;border-radius:10px;padding:10px 14px;box-shadow:0 3px 10px rgba(0,0,0,.2);color:#1f2328}',
+    '#esaplus .ep-set label{display:block;margin:4px 0;cursor:pointer;white-space:nowrap}',
+    '#esaplus .ep-set b{display:block;margin-bottom:4px}'
   ].join('\n');
 
-  var box = document.createElement('div');
-  box.id = 'esaplus';
-  var menu = document.createElement('div');
-  menu.className = 'ep-menu';
-  MODULES.forEach(function (m) {
-    var b = document.createElement('button');
-    b.className = 'ep-item';
-    b.textContent = m.icon + ' ' + m.name;
-    b.addEventListener('click', function () {
-      box.classList.remove('open');
-      try { m.run(); } catch (e) { alert(m.name + ' 發生錯誤：' + e.message); }
-    });
-    menu.appendChild(b);
-  });
-  var ver = document.createElement('div');
-  ver.className = 'ep-ver';
-  ver.textContent = '校務系統強化包 v' + PACK_VER;
-  menu.appendChild(ver);
-  var main = document.createElement('button');
-  main.className = 'ep-main';
-  main.textContent = '⚡ 強化包';
+  var box = el('div'); box.id = 'esaplus';
+  var menu = el('div', 'ep-menu');
+  var main = el('button', 'ep-main', '⚡ 強化包');
   main.title = '校務系統強化包';
-  main.addEventListener('click', function () { box.classList.toggle('open'); });
+  main.addEventListener('click', function () { box.classList.toggle('open'); if (box.classList.contains('open')) buildMenu(false); });
   box.appendChild(menu);
   box.appendChild(main);
+
+  function buildMenu(settings) {
+    menu.innerHTML = '';
+    var hid = hidden();
+    if (settings) {
+      var set = el('div', 'ep-set');
+      set.appendChild(el('b', '', '要顯示哪些功能？'));
+      MODULES.forEach(function (m) {
+        var lb = el('label'), cb = el('input');
+        cb.type = 'checkbox'; cb.checked = hid.indexOf(m.id) < 0;
+        cb.addEventListener('change', function () {
+          var h = hidden().filter(function (x) { return x !== m.id; });
+          if (!cb.checked) h.push(m.id);
+          setHidden(h);
+        });
+        lb.appendChild(cb); lb.appendChild(document.createTextNode(' ' + m.icon + ' ' + m.name));
+        set.appendChild(lb);
+      });
+      menu.appendChild(set);
+      var foot = el('div', 'ep-foot'), back = el('a', '', '完成');
+      back.addEventListener('click', function (e) { e.stopPropagation(); buildMenu(false); });
+      foot.appendChild(back);
+      menu.appendChild(foot);
+      return;
+    }
+    var shown = MODULES.filter(function (m) { return hid.indexOf(m.id) < 0; });
+    shown.forEach(function (m) {
+      var b = el('button', 'ep-item', m.icon + ' ' + m.name);
+      b.appendChild(el('small', '', m.hint));
+      b.addEventListener('click', function () {
+        box.classList.remove('open');
+        try { m.run(); } catch (e) { alert(m.name + ' 發生錯誤：' + e.message); }
+        refresh();
+      });
+      menu.appendChild(b);
+    });
+    if (!shown.length) menu.appendChild(el('div', 'ep-foot', '所有功能都被藏起來了'));
+    var foot2 = el('div', 'ep-foot'), gear = el('a', '', '⚙ 選擇要顯示的功能');
+    gear.addEventListener('click', function (e) { e.stopPropagation(); buildMenu(true); });
+    foot2.appendChild(el('span', '', 'v' + PACK_VER));
+    foot2.appendChild(gear);
+    menu.appendChild(foot2);
+  }
 
   // 點按鈕以外的地方就收起選單
   document.addEventListener('click', function (e) { if (!box.contains(e.target)) box.classList.remove('open'); }, true);
 
-  // 登入後才顯示；功能面板開著時隱藏（避免擋到面板）
+  function panelOpen() {
+    return MODULES.some(function (m) {
+      var p = document.getElementById(m.panel);
+      return p && p.isConnected && getComputedStyle(p).display !== 'none';
+    });
+  }
+  // 登入後才顯示；任何功能面板開著時隱藏（避免擋到面板）
   function refresh() {
     if (!document.body) return;
     if (!css.isConnected) (document.head || document.documentElement).appendChild(css);
     if (!box.isConnected) document.body.appendChild(box);
-    var show = loggedIn() && !document.getElementById('lrv-root');
+    var show = loggedIn() && !panelOpen();
     box.style.display = show ? '' : 'none';
     if (!show) box.classList.remove('open');
   }
