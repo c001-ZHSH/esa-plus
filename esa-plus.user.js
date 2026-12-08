@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         校務系統強化包
 // @namespace    esa-plus.c001-ZHSH
-// @version      2026.12.8.800
+// @version      2026.12.8.902
 // @description  新北市校務行政系統的加強功能：假單快速審核、場地批次預約、陳情案件批次匯出、選社結果匯出
 // @match        https://esa.ntpc.edu.tw/*
 // @noframes
@@ -17,7 +17,8 @@
   if (window.top !== window.self) return;
   if (window.__esaPlusLoaded) return;
   window.__esaPlusLoaded = true;
-  var PACK_VER = '2026.12.8.800';
+  var PACK_VER = '2026.12.8.902';
+  var UPDATE_URL = 'https://raw.githubusercontent.com/c001-ZHSH/esa-plus/main/esa-plus.user.js';
   var MODULES = [
     { id: "lrv-root", name: "假單快速審核", icon: "📝", hint: "任何頁面都可以開", panel: "lrv-root", run: function () {
 (function () {
@@ -3379,7 +3380,16 @@
     if (!shown.length) menu.appendChild(el('div', 'ep-foot', '所有功能都被藏起來了'));
     var foot2 = el('div', 'ep-foot'), gear = el('a', '', '⚙ 選擇要顯示的功能');
     gear.addEventListener('click', function (e) { e.stopPropagation(); buildMenu(true); });
+    var upd = el('a', '', '🔄 更新');
+    upd.title = '打開 Tampermonkey 的更新畫面';
+    upd.addEventListener('click', function (e) {
+      e.stopPropagation();
+      box.classList.remove('open');
+      // Tampermonkey 會攔下這個網址，顯示它自己的更新畫面：有新版會出現「更新」，已是最新版會出現「重新安裝」
+      window.open(UPDATE_URL, '_blank');
+    });
     foot2.appendChild(el('span', '', 'v' + PACK_VER));
+    foot2.appendChild(upd);
     foot2.appendChild(gear);
     menu.appendChild(foot2);
   }
