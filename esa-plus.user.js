@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         校務系統強化包
 // @namespace    esa-plus.c001-ZHSH
-// @version      2026.12.8.902
+// @version      2026.12.8.912
 // @description  新北市校務行政系統的加強功能：假單快速審核、場地批次預約、陳情案件批次匯出、選社結果匯出
 // @match        https://esa.ntpc.edu.tw/*
 // @noframes
@@ -17,7 +17,7 @@
   if (window.top !== window.self) return;
   if (window.__esaPlusLoaded) return;
   window.__esaPlusLoaded = true;
-  var PACK_VER = '2026.12.8.902';
+  var PACK_VER = '2026.12.8.912';
   var UPDATE_URL = 'https://raw.githubusercontent.com/c001-ZHSH/esa-plus/main/esa-plus.user.js';
   var MODULES = [
     { id: "lrv-root", name: "假單快速審核", icon: "📝", hint: "任何頁面都可以開", panel: "lrv-root", run: function () {
@@ -1239,7 +1239,7 @@
 (function () {
   'use strict';
 
-  var VER = '1.5';
+  var VER = '1.6';
   var PANEL_ID = 'vbPanel';
   var PENDING_KEY = 'vb_pending_restore';
 
@@ -1249,21 +1249,29 @@
   }
 
   /* ---------- 找到頁面本身的 Angular 服務 ---------- */
-  var ds = null, mainScope = null;
-  var scopeEls = document.querySelectorAll('.ng-scope');
-  if (!window.angular) {
-    alert('找不到場地預約系統。\n請先進入校務系統的「【新】場地預約」頁面，再從「⚡ 強化包」開這個功能。');
-    return;
+  // 場地預約可能直接是整頁，也可能被包在校務系統外框的 iframe 裡（module-list2），所以每一層都找
+  var ds = null, mainScope = null, angular = null;
+  function scan(w, depth) {
+    if (depth > 4 || (ds && mainScope)) return;
+    var doc, ng;
+    try { doc = w.document; ng = w.angular; } catch (e) { return; }  // 別的網站的框架讀不到，跳過
+    if (ng && ng.element) {
+      var els = doc.querySelectorAll('.ng-scope'), fds = null, fms = null;
+      for (var i = 0; i < els.length; i++) {
+        var inj = ng.element(els[i]).injector();
+        if (!fds && inj && inj.has('webClassmgtDatas')) fds = inj.get('webClassmgtDatas');
+        var sc = ng.element(els[i]).scope();
+        if (!fms && sc && sc.main && sc.main.ca && sc.main.ca.id) fms = sc;
+        if (fds && fms) break;
+      }
+      if (fds && fms) { ds = fds; mainScope = fms; angular = ng; return; }
+    }
+    var fr = doc.querySelectorAll('iframe,frame');
+    for (var j = 0; j < fr.length; j++) { try { scan(fr[j].contentWindow, depth + 1); } catch (e) {} }
   }
-  for (var i = 0; i < scopeEls.length; i++) {
-    var inj = angular.element(scopeEls[i]).injector();
-    if (!ds && inj && inj.has('webClassmgtDatas')) ds = inj.get('webClassmgtDatas');
-    var s = angular.element(scopeEls[i]).scope();
-    if (!mainScope && s && s.main && s.main.ca && s.main.ca.id) mainScope = s;
-    if (ds && mainScope) break;
-  }
+  scan(window, 0);
   if (!ds || !mainScope) {
-    alert('找不到場地預約系統。\n請先進入校務系統的「【新】場地預約」頁面，再從「⚡ 強化包」開這個功能。');
+    alert('找不到場地預約系統。\n請先進入校務系統的「【新】場地預約」頁面（等清單出現），再從「⚡ 強化包」開這個功能。');
     return;
   }
   var main = mainScope.main;
