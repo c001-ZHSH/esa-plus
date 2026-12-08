@@ -1,13 +1,17 @@
 // ==UserScript==
 // @name         校務系統強化包
 // @namespace    esa-plus.c001-ZHSH
-// @version      2026.12.8.1552
+// @version      2026.12.8.1827
 // @description  新北市校務行政系統與 e-school 訂餐後台的加強功能：假單快速審核、場地批次預約、陳情案件批次匯出、選社結果匯出、批次編輯商品、訂餐報表產生器
 // @match        https://esa.ntpc.edu.tw/*
 // @match        *://e-school.tw/*
 // @match        *://*.e-school.tw/*
 // @noframes
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      script.google.com
+// @connect      script.googleusercontent.com
+// @connect      www.google.com
+// @connect      accounts.google.com
 // @sandbox      JavaScript
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/c001-ZHSH/esa-plus/main/esa-plus.meta.js
@@ -16,16 +20,19 @@
 
 (function () {
   'use strict';
-  if (window.top !== window.self) return;
-  if (window.__esaPlusLoaded) return;
-  window.__esaPlusLoaded = true;
+  // 有用到 Tampermonkey 的 GM_xmlhttpRequest，程式跑在隔離環境；W＝真正的網頁 window（各功能借用網頁的 angular 等要靠它）
+  var W = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+  if (W.top !== W.self) return;
+  if (W.__esaPlusLoaded) return;
+  W.__esaPlusLoaded = true;
   // 這支程式在哪個網站：esa＝校務系統、eschool＝e-school 訂餐後台
   var SITE = location.hostname === 'esa.ntpc.edu.tw' ? 'esa' : (/(^|\.)e-school\.tw$/.test(location.hostname) ? 'eschool' : '');
   if (!SITE) return;
-  var PACK_VER = '2026.12.8.1552';
+  var PACK_VER = '2026.12.8.1827';
   var UPDATE_URL = 'https://raw.githubusercontent.com/c001-ZHSH/esa-plus/main/esa-plus.user.js';
+  var ACL_URL = 'https://script.google.com/a/macros/mail2.chshs.ntpc.edu.tw/s/AKfycbwLiIondJLJpP__bEwRBajEunQRA4KzDuZGUIMO7CWoAZnqfZgNJwOeT-T0RdMhHysu0Q/exec';
   var MODULES = [
-    { id: "lrv-root", name: "假單快速審核", icon: "📝", hint: "任何頁面都可以開", panel: "lrv-root", site: "esa", auto: false, run: function () {
+    { id: "lrv-root", name: "假單快速審核", icon: "📝", hint: "任何頁面都可以開", panel: "lrv-root", site: "esa", auto: false, run: function () { (function (window) {
 (function () {
   var VER = '1.3';
   var ROOT_ID = 'lrv-root';
@@ -1239,8 +1246,8 @@
   load();
 })();
 
-} },
-{ id: "vbPanel", name: "場地批次預約", icon: "🏫", hint: "先進入【新】場地預約", panel: "vbPanel", site: "esa", auto: false, run: function () {
+}).call(W, W); } },
+{ id: "vbPanel", name: "場地批次預約", icon: "🏫", hint: "先進入【新】場地預約", panel: "vbPanel", site: "esa", auto: false, run: function () { (function (window) {
 (function () {
   'use strict';
 
@@ -1959,8 +1966,8 @@
   });
 })();
 
-} },
-{ id: "pex-root", name: "陳情案件批次匯出", icon: "📮", hint: "先打開陳情案件管理", panel: "pex-root", site: "esa", auto: false, run: function () {
+}).call(W, W); } },
+{ id: "pex-root", name: "陳情案件批次匯出", icon: "📮", hint: "先打開陳情案件管理", panel: "pex-root", site: "esa", auto: false, run: function () { (function (window) {
 (function () {
   'use strict';
   var VER = '1.6';
@@ -2820,8 +2827,8 @@
   load();
 })();
 
-} },
-{ id: "__clubDumpPanel", name: "選社結果匯出", icon: "🎯", hint: "先進入線上選社 → 學生選社結果", panel: "__clubDumpPanel", site: "esa", auto: false, run: function () {
+}).call(W, W); } },
+{ id: "__clubDumpPanel", name: "選社結果匯出", icon: "🎯", hint: "先進入線上選社 → 學生選社結果", panel: "__clubDumpPanel", site: "esa", auto: false, run: function () { (function (window) {
 (function () {
   'use strict';
   if (window.__clubDumpRunning) { alert('已經在執行中了，請看畫面上的面板。'); return; }
@@ -3320,8 +3327,8 @@
   }
 })();
 
-} },
-{ id: "bulkDatePanel", name: "批次編輯商品", icon: "📦", hint: "e-school 商品清單頁；點一次之後會自動開", panel: "bulkDatePanel", site: "eschool", auto: true, run: function () {
+}).call(W, W); } },
+{ id: "bulkDatePanel", name: "批次編輯商品", icon: "📦", hint: "e-school 商品清單頁；點一次之後會自動開", panel: "bulkDatePanel", site: "eschool", auto: true, run: function () { (function (window) {
 (function () {
   'use strict';
 
@@ -5398,8 +5405,8 @@
   render();
 })();
 
-} },
-{ id: "orderReportPanel", name: "訂餐報表產生器", icon: "🧾", hint: "先查出「班級訂餐商品統計表」或「訂餐查詢(明細)」", panel: "orderReportPanel", site: "eschool", auto: false, run: function () {
+}).call(W, W); } },
+{ id: "orderReportPanel", name: "訂餐報表產生器", icon: "🧾", hint: "先查出「班級訂餐商品統計表」或「訂餐查詢(明細)」", panel: "orderReportPanel", site: "eschool", auto: false, run: function () { (function (window) {
 (function () {
   'use strict';
 
@@ -6957,15 +6964,52 @@
   buildPanel(recs, findDate() || R4.date, !!sdoc);
 })();
 
-} }
+}).call(W, W); } }
   ];
+  var ALL_NAMES = MODULES.map(function (m) { return m.name; });
   var HIDE_KEY = 'esaplus-hidden';
   var AUTO_KEY = 'esaplus-auto-';   // 「每次自動開啟」的功能：這台電腦點過一次才會自動開
   MODULES = MODULES.filter(function (m) { return m.site === SITE; });
   if (!MODULES.length) return;
+
+  // ---- 誰可以看到哪些功能：用 Chrome 登入的學校 Google 帳號，問校內的 Apps Script（名單在試算表） ----
+  var ACL_KEY = 'esaplus-acl';
+  var ACL_FRESH = 30 * 60 * 1000;   // 30 分鐘內查過就不再問
+  var acl = null;                   // {email, owner, mods:[功能名稱], t}
+  var aclFail = '';                 // 查不到的原因
+  var aclBusy = false;
+  try { acl = JSON.parse(localStorage.getItem(ACL_KEY) || 'null'); } catch (e) { acl = null; }
+  function allowed(m) { return !!acl && (acl.owner || (acl.mods || []).indexOf(m.name) >= 0); }
+  function checkAcl(force) {
+    if (aclBusy) return;
+    if (!force && acl && Date.now() - acl.t < ACL_FRESH) return;
+    if (typeof GM_xmlhttpRequest !== 'function') { aclFail = '強化包版本太舊，請按「🔄 更新」'; return; }
+    aclBusy = true;
+    GM_xmlhttpRequest({
+      method: 'GET', timeout: 20000,
+      url: ACL_URL + '?mods=' + encodeURIComponent(JSON.stringify(ALL_NAMES)),
+      onload: function (r) {
+        aclBusy = false;
+        var j = null;
+        try { j = JSON.parse(r.responseText); } catch (e) {}
+        if (j && j.ok) {
+          acl = { email: j.email, owner: !!j.owner, mods: j.mods || [], t: Date.now() };
+          aclFail = '';
+          try { localStorage.setItem(ACL_KEY, JSON.stringify(acl)); } catch (e) {}
+          autoStart();
+        } else {
+          aclFail = 'login';
+        }
+        refresh();
+      },
+      onerror: function () { aclBusy = false; aclFail = 'net'; refresh(); },
+      ontimeout: function () { aclBusy = false; aclFail = 'net'; refresh(); }
+    });
+  }
   function autoOn(m) { try { return localStorage.getItem(AUTO_KEY + m.id) === '1'; } catch (e) { return false; } }
   function setAuto(m, on) { try { if (on) localStorage.setItem(AUTO_KEY + m.id, '1'); else localStorage.removeItem(AUTO_KEY + m.id); } catch (e) {} }
   function start(m) {
+    if (!allowed(m)) return;
     if (m.auto) setAuto(m, true);
     try { m.run(); } catch (e) { alert(m.name + ' 發生錯誤：' + e.message); }
   }
@@ -7007,7 +7051,7 @@
     if (settings) {
       var set = el('div', 'ep-set');
       set.appendChild(el('b', '', '要顯示哪些功能？'));
-      MODULES.forEach(function (m) {
+      MODULES.filter(allowed).forEach(function (m) {
         var lb = el('label'), cb = el('input');
         cb.type = 'checkbox'; cb.checked = hid.indexOf(m.id) < 0;
         cb.addEventListener('change', function () {
@@ -7019,13 +7063,17 @@
         set.appendChild(lb);
       });
       menu.appendChild(set);
-      var foot = el('div', 'ep-foot'), back = el('a', '', '完成');
+      var foot = el('div', 'ep-foot'), back = el('a', '', '完成'), re = el('a', '', '重新確認帳號');
       back.addEventListener('click', function (e) { e.stopPropagation(); buildMenu(false); });
+      re.addEventListener('click', function (e) { e.stopPropagation(); re.textContent = '確認中…'; checkAcl(true); setTimeout(function () { buildMenu(true); }, 2500); });
+      foot.appendChild(el('span', '', acl ? acl.email : '還沒確認帳號'));
+      foot.appendChild(re);
       foot.appendChild(back);
       menu.appendChild(foot);
       return;
     }
-    var shown = MODULES.filter(function (m) { return hid.indexOf(m.id) < 0; });
+    if (!acl) { accountHelp(); return; }
+    var shown = MODULES.filter(function (m) { return allowed(m) && hid.indexOf(m.id) < 0; });
     shown.forEach(function (m) {
       var b = el('button', 'ep-item', m.icon + ' ' + m.name);
       b.appendChild(el('small', '', m.hint));
@@ -7053,6 +7101,24 @@
     menu.appendChild(foot2);
   }
 
+  // 還沒確認出學校帳號時，選單裡只放說明
+  function accountHelp() {
+    var set = el('div', 'ep-set');
+    set.style.maxWidth = '330px'; set.style.whiteSpace = 'normal';
+    if (aclBusy || !aclFail) {
+      set.appendChild(el('b', '', '正在確認您的學校帳號…'));
+    } else {
+      set.appendChild(el('b', '', '還沒辦法確認您的學校帳號'));
+      set.appendChild(el('div', '', aclFail === 'net' ? '連不上 Google，請確認網路後再試一次。' :
+        aclFail === 'login' ? '強化包要用 Chrome 裡登入的學校 Google 帳號（@mail2.chshs.ntpc.edu.tw）判斷您能用哪些功能。請先在這個 Chrome 登入學校帳號；如果同時登入了私人 Gmail，請改用只登入學校帳號的 Chrome 使用者。' : aclFail));
+    }
+    menu.appendChild(set);
+    var foot = el('div', 'ep-foot'), re = el('a', '', '重新確認');
+    re.addEventListener('click', function (e) { e.stopPropagation(); checkAcl(true); buildMenu(false); setTimeout(function () { if (box.classList.contains('open')) buildMenu(false); }, 3000); });
+    foot.appendChild(re);
+    menu.appendChild(foot);
+  }
+
   // 點按鈕以外的地方就收起選單
   document.addEventListener('click', function (e) { if (!box.contains(e.target)) box.classList.remove('open'); }, true);
 
@@ -7068,12 +7134,21 @@
     if (!document.body) return;
     if (!css.isConnected) (document.head || document.documentElement).appendChild(css);
     if (!box.isConnected) document.body.appendChild(box);
-    var show = loggedIn() && !panelOpen();
+    // 確認過帳號、但一個功能都沒開給這個人 → 連按鈕都不出現
+    var none = acl && !MODULES.some(allowed);
+    var show = loggedIn() && !panelOpen() && !none;
     box.style.display = show ? '' : 'none';
     if (!show) box.classList.remove('open');
   }
   refresh();
   setInterval(refresh, 1500);
   // 這台電腦開過的「常駐」功能，進來就自動開
-  MODULES.forEach(function (m) { if (m.auto && autoOn(m) && hidden().indexOf(m.id) < 0) start(m); });
+  function autoStart() {
+    MODULES.forEach(function (m) {
+      if (m.auto && autoOn(m) && allowed(m) && hidden().indexOf(m.id) < 0 && !document.getElementById(m.panel)) start(m);
+    });
+  }
+  autoStart();
+  checkAcl(false);
+  setInterval(function () { checkAcl(false); }, ACL_FRESH);
 })();
